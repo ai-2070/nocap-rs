@@ -26,22 +26,41 @@ pub struct Case {
     pub values: String,
     /// `None` if `when` was false; the panic message if it panicked.
     pub result: Result<Option<bool>, String>,
+    /// Whether the values could be made at all.
+    made: bool,
 }
 
 impl Case {
     /// Run `law`, turning a panic into a result.
     pub fn of(values: String, law: impl FnOnce() -> Option<bool>) -> Self {
-        let result = quietly(|| catch_unwind(AssertUnwindSafe(law))).map_err(|payload| {
-            let text = payload.downcast_ref::<&str>().map(|s| (*s).to_string());
-            text.or_else(|| payload.downcast_ref::<String>().cloned())
-                .unwrap_or_else(|| "no message".to_string())
-        });
-        Self { values, result }
+        Self {
+            values,
+            result: caught(law),
+            made: true,
+        }
+    }
+
+    /// Draw values from `source` and run the law on them. Drawing can panic
+    /// too: it may run the code that the law is about.
+    fn draw(law: &impl Fn(&mut Source, bool) -> Self, source: &mut Source, show: bool) -> Self {
+        caught(|| law(source, show)).unwrap_or_else(|message| Self {
+            values: String::new(),
+            result: Err(message),
+            made: false,
+        })
     }
 
     fn fails(&self) -> bool {
         !matches!(self.result, Ok(None | Some(true)))
     }
+}
+
+fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    quietly(|| catch_unwind(AssertUnwindSafe(f))).map_err(|payload| {
+        let text = payload.downcast_ref::<&str>().map(|s| (*s).to_string());
+        text.or_else(|| payload.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "no message".to_string())
+    })
 }
 
 /// Where a law is.
@@ -105,11 +124,14 @@ pub fn check(place: Place, cases: u64, law: impl Fn(&mut Source, bool) -> Case) 
             break;
         }
         let mut source = Source::random(seed ^ hash(&draw.to_string()));
-        let case = law(&mut source, false);
+        let case = Case::draw(&law, &mut source, false);
         if case.fails() {
-            report.cases += 1;
-            report.verdict = Verdict::Refuted;
-            report.detail = explain(&law, smallest(&law, source.taken().to_vec()));
+            if case.made {
+                report.cases += 1;
+                report.verdict = Verdict::Refuted;
+            }
+            let choices = smallest(&law, case.made, source.taken().to_vec());
+            report.detail = explain(&law, choices);
             return report;
         }
         match case.result {
@@ -129,18 +151,20 @@ pub fn check(place: Place, cases: u64, law: impl Fn(&mut Source, bool) -> Case) 
 }
 
 fn explain(law: &impl Fn(&mut Source, bool) -> Case, choices: Vec<u64>) -> String {
-    let case = law(&mut Source::replay(choices), true);
+    let case = Case::draw(law, &mut Source::replay(choices), true);
     let outcome = match case.result {
         Ok(Some(false)) => "it returned false".to_string(),
-        Err(message) => format!("it panicked: {message}"),
+        Err(message) if case.made => format!("it panicked: {message}"),
+        Err(message) => format!("making the values for it panicked: {message}"),
         Ok(_) => "it failed once and then passed on the same values: it is not a pure function"
             .to_string(),
     };
     format!("{}{outcome}", case.values)
 }
 
-/// Look for a shorter, then lower, sequence of choices that still fails.
-fn smallest(law: &impl Fn(&mut Source, bool) -> Case, mut best: Vec<u64>) -> Vec<u64> {
+/// Look for a shorter, then lower, sequence of choices that still fails in the
+/// same place: in the law, or before it in making its values.
+fn smallest(law: &impl Fn(&mut Source, bool) -> Case, made: bool, mut best: Vec<u64>) -> Vec<u64> {
     let mut runs = SHRINK_RUNS;
     let mut attempt = |candidate: Vec<u64>, best: &mut Vec<u64>| {
         if runs == 0 {
@@ -148,7 +172,8 @@ fn smallest(law: &impl Fn(&mut Source, bool) -> Case, mut best: Vec<u64>) -> Vec
         }
         runs -= 1;
         let mut source = Source::replay(candidate);
-        if !law(&mut source, false).fails() {
+        let case = Case::draw(law, &mut source, false);
+        if !case.fails() || case.made != made {
             return false;
         }
         let taken = source.taken().to_vec();

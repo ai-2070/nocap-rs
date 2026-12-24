@@ -47,3 +47,16 @@
 
 - Laws need private state, so they belong in Net's wire crate behind a `cfg`. Until a Net branch is agreed, they are kept here as an overlay on a pinned Net commit, and Net is not touched.
 - Charon and Aeneas have no Windows binaries. The driver uses Docker: the only WSL distribution on the first development machine is Docker's own.
+
+## Outcome so far
+
+- **0, done: the answer is no.** Aeneas does not translate the receiver without a rewrite, so
+  the plan's stop applies to milestones 3 to 6. See
+  [the spike](../spikes/0001-aeneas-on-cap-part.md). The engine has to be chosen again.
+- **1, done.** There is a third verdict, `untested`, for a law whose condition no case met.
+- **2, done**, as an overlay in `net/`, not on a branch of Net. See
+  [the laws](../net-laws.md).
+- **3 to 6, not started.** Nothing is proved, and `cargo nocap check` does not exist.
+
+Where the build differs: there is no `doctor` command and no `lean/`, since both depend on
+the engine. The spike ran in GitHub Actions and in a container; there is no driver for it.

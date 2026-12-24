@@ -62,12 +62,14 @@ impl Source {
         options[self.up_to(options.len() as u64 - 1) as usize]
     }
 
-    /// At most `max` items, each made by `item`.
+    /// At most `max` items, each made by `item`, and about half that many on
+    /// average.
     pub fn list<T>(&mut self, max: usize, mut item: impl FnMut(&mut Self) -> T) -> Vec<T> {
         let mut items = Vec::new();
+        let go_on = (max as u64 / 2).max(3);
         // The choice to go on stands next to the item, so that dropping both
         // from the sequence drops the item.
-        while items.len() < max && self.up_to(7) != 0 {
+        while items.len() < max && self.up_to(go_on) != 0 {
             items.push(item(self));
         }
         items

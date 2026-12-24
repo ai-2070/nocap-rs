@@ -52,11 +52,15 @@ fn false_laws_are_refuted_with_the_smallest_case_and_the_same_way_twice() {
         "{text}"
     );
     assert!(
+        text.contains("    making the values for it panicked: too high\n"),
+        "{text}"
+    );
+    assert!(
         text.contains("untested  fixture::bad::never_applies"),
         "{text}"
     );
     assert!(
-        text.ends_with("\nfailed: 0 tested, 2 refuted, 1 untested\n"),
+        text.ends_with("\nfailed: 0 tested, 2 refuted, 2 untested\n"),
         "{text}"
     );
     assert_eq!(text, stdout(&nocap(&["--features", "bad"])));

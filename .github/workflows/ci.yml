@@ -22,3 +22,20 @@ jobs:
       - run: cargo test --workspace --features nocap/std
       - name: The attribute alone builds without std
         run: cargo check -p nocap
+  net:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [test, mutants]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: bash scripts/net-laws.sh setup
+      # The mutants start from this build.
+      - run: bash scripts/net-laws.sh test
+        env:
+          NOCAP_CASES: ${{ matrix.what == 'test' && 20000 || 1000 }}
+      - if: matrix.what == 'mutants'
+        run: bash scripts/net-laws.sh mutants

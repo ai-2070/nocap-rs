@@ -57,6 +57,21 @@ mod bad {
         a + b >= a
     }
 
+    #[derive(Debug)]
+    struct Unmade;
+
+    impl nocap::Value for Unmade {
+        fn draw(source: &mut nocap::Source) -> Self {
+            assert!(source.up_to(9) < 5, "too high");
+            Self
+        }
+    }
+
+    #[law]
+    fn values_cannot_be_made(_a: Unmade) -> bool {
+        true
+    }
+
     #[law(when(a != a))]
     fn never_applies(a: u8) -> bool {
         a == 0
