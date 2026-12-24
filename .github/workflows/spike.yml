@@ -21,7 +21,9 @@ jobs:
           - { name: header, item: "crate::cap_part::header" }
     steps:
       - uses: actions/checkout@v4
-      - run: bash scripts/spike.sh "${{ matrix.name }}" "${{ matrix.item }}"
+      - run: bash scripts/spike.sh setup
+      - run: bash scripts/spike.sh run "${{ matrix.name }}" "${{ matrix.item }}"
+      - run: cat "target/spike/out/${{ matrix.name }}/summary.txt"
       - uses: actions/upload-artifact@v4
         if: always()
         with:

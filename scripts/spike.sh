@@ -1,46 +1,60 @@
 #!/usr/bin/env bash
-# Translate one module of Net's wire crate with Charon and Aeneas and record
-# what they say. A failure of either tool is a result, not a script error.
-# usage: spike.sh <name> <item path>     (Linux; run from the repo root)
+# Translate modules of Net's wire crate with Charon and Aeneas and record what
+# they say. A failure of either tool is a result, not a script error.
+#   spike.sh setup               fetch the pinned tools and Net into $WORK
+#   spike.sh run <name> <item>   translate the items at <item>
+# Runs on Linux from the repo root. $WORK (about 4 GB) may be a tmpfs, $OUT
+# receives the logs and the generated Lean.
 set -euo pipefail
-name=$1 item=$2
 root=$PWD
+WORK=${WORK:-$root/target/spike/work} OUT=${OUT:-$root/target/spike/out}
+export RUSTUP_HOME=$WORK/rustup CARGO_HOME=$WORK/cargo PATH=$WORK/aeneas:$PATH
+wire=$WORK/net/net/crates/net/wire
 pin() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" "$root/pins.toml"; }
-work=$root/target/spike out=$root/target/spike/out/$name
-mkdir -p "$work/aeneas" "$out"
 
-curl -sSfL -o "$work/aeneas.tar.gz" \
-  "https://github.com/AeneasVerif/aeneas/releases/download/$(pin aeneas)/aeneas-linux-x86_64.tar.gz" &
-fetch=$!
-rustup toolchain install "$(pin rust)" --profile minimal -c rustc-dev -c llvm-tools -c rust-src &
-rust=$!
-git init -q "$work/net"
-git -C "$work/net" fetch -q --depth 1 https://github.com/ai-2070/net "$(pin net)"
-git -C "$work/net" checkout -q FETCH_HEAD
-wait $fetch; wait $rust
-echo "$(pin aeneas_sha256)  $work/aeneas.tar.gz" | sha256sum -c -
-# The Lean library is not needed to translate.
-tar -xzf "$work/aeneas.tar.gz" -C "$work/aeneas" --exclude=backends
-export PATH=$work/aeneas:$PATH
+setup() {
+  mkdir -p "$WORK/aeneas" "$OUT"
+  local pids=() p
+  # The Lean library is not needed to translate.
+  ( curl -sSfL -o "$WORK/aeneas.tar.gz" "https://github.com/AeneasVerif/aeneas/releases/download/$(pin aeneas)/aeneas-linux-x86_64.tar.gz"
+    echo "$(pin aeneas_sha256)  $WORK/aeneas.tar.gz" | sha256sum -c -
+    tar -xzf "$WORK/aeneas.tar.gz" -C "$WORK/aeneas" --exclude=backends
+    rm "$WORK/aeneas.tar.gz" ) & pids+=($!)
+  rustup toolchain install "$(pin rust)" --profile minimal -c rustc-dev -c llvm-tools -c rust-src & pids+=($!)
+  ( git init -q "$WORK/net"
+    git -C "$WORK/net" fetch -q --depth 1 --filter=blob:none https://github.com/ai-2070/net "$(pin net)"
+    git -C "$WORK/net" sparse-checkout set net/crates/net/wire
+    git -C "$WORK/net" checkout -q FETCH_HEAD
+    # Only the wire crate, so that cargo does not ask for the other members.
+    cd "$WORK/net/net/crates/net" && rm -f rust-toolchain.toml
+    printf '[workspace]\nmembers = ["wire"]\nresolver = "2"\n[workspace.package]\nversion = "0.50.0"\nrust-version = "1.100"\n' > Cargo.toml
+  ) & pids+=($!)
+  for p in "${pids[@]}"; do wait "$p"; done
+  charon cargo --help > "$OUT/charon-help.txt" 2>&1 || true
+  aeneas -help > "$OUT/aeneas-help.txt" 2>&1 || true
+  (cd "$wire" && cargo "+$(pin rust)" fetch -q)
+}
 
-charon cargo --help > "$out/charon-help.txt" 2>&1 || true
-aeneas -help > "$out/aeneas-help.txt" 2>&1 || true
+run() {
+  local name=$1 item=$2 out=$OUT/$1 llbc=$WORK/$1.llbc
+  rm -rf "$out"; mkdir -p "$out"
+  cd "$wire"
+  set +e
+  CARGO_TARGET_DIR=$WORK/target-$name charon cargo --preset=aeneas --start-from "$item" --dest-file "$llbc" > "$out/charon.log" 2>&1
+  echo "charon exit $?" > "$out/summary.txt"
+  if [ -f "$llbc" ]; then
+    aeneas -backend lean -split-files -dest "$out/lean" "$llbc" > "$out/aeneas.log" 2>&1
+    echo "aeneas exit $?" >> "$out/summary.txt"
+  fi
+  {
+    for log in charon aeneas; do
+      [ -f "$out/$log.log" ] || continue
+      echo "--- $log: distinct errors"
+      sed 's/\x1b\[[0-9;]*m//g' "$out/$log.log" | grep -iE '^\[?error|Uncaught' | sort | uniq -c | sort -rn | head -40
+    done
+    echo "--- generated"; find "$out/lean" -name '*.lean' -exec wc -l {} + 2>/dev/null
+    echo "--- axioms and sorries"; grep -rnE '^axiom|sorry' "$out/lean" 2>/dev/null | cut -c1-200 | head -150
+  } >> "$out/summary.txt"
+}
 
-cd "$work/net/net/crates/net/wire"
-set +e
-charon cargo --preset=aeneas --start-from "$item" --dest-file "$out/$name.llbc" > "$out/charon.log" 2>&1
-echo "charon exit $?" | tee "$out/summary.txt"
-if [ -f "$out/$name.llbc" ]; then
-  aeneas -backend lean -split-files -dest "$out/lean" "$out/$name.llbc" > "$out/aeneas.log" 2>&1
-  echo "aeneas exit $?" | tee -a "$out/summary.txt"
-fi
-{
-  for log in charon aeneas; do
-    [ -f "$out/$log.log" ] || continue
-    echo "--- $log: distinct errors"
-    sed 's/\x1b\[[0-9;]*m//g' "$out/$log.log" | grep -iE '^\[?error|^error|Uncaught' | sort | uniq -c | sort -rn | head -40
-  done
-  echo "--- generated"; find "$out/lean" -name '*.lean' -exec wc -l {} + 2>/dev/null
-  echo "--- axioms and sorries"; grep -rnE '^axiom|sorry' "$out/lean" 2>/dev/null | cut -c1-200 | head -150
-} | tee -a "$out/summary.txt"
-rm -f "$out/$name.llbc"
+"$@"
