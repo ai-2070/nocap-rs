@@ -1,0 +1,30 @@
+name: spike
+on:
+  push:
+    paths: [scripts/spike.sh, pins.toml, .github/workflows/spike.yml]
+permissions:
+  contents: read
+concurrency:
+  group: spike-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  translate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: receiver, item: "crate::cap_part::receiver" }
+          - { name: emit, item: "crate::cap_part::emit" }
+          - { name: record, item: "crate::cap_part::record" }
+          - { name: header, item: "crate::cap_part::header" }
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/spike.sh "${{ matrix.name }}" "${{ matrix.item }}"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: spike-${{ matrix.name }}
+          path: target/spike/out
+          retention-days: 7

@@ -1,0 +1,5 @@
+# Every tool version a verdict depends on.
+rust = "nightly-2026-11-25"
+aeneas = "nightly-2026.12.23-6aaefc2"
+aeneas_sha256 = "cbbae7f09a6f5d4c32faf0f6a6ab62ab0b249f576a09bab44f4c0368f964b2dc"
+net = "f9cc1310303973621d5ff051404517e8ee060202"
