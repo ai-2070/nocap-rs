@@ -1,0 +1,15 @@
+[workspace]
+resolver = "3"
+members = ["crates/nocap", "crates/nocap-macros", "crates/cargo-nocap"]
+exclude = ["crates/cargo-nocap/tests/fixture"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/ai-2070/nocap-rs"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"

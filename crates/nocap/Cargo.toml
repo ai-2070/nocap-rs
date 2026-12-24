@@ -1,0 +1,18 @@
+[package]
+name = "nocap"
+description = "State what must always be true of a Rust function, as a Rust function."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+# What runs laws: generated values, shrinking, reports. For dev-dependencies.
+std = []
+
+[dependencies]
+nocap-macros = { path = "../nocap-macros", version = "0.1.0" }
+
+[lints]
+workspace = true

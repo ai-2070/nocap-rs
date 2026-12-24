@@ -1,0 +1,14 @@
+[package]
+name = "fixture"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+
+[features]
+good = []
+bad = []
+abort = []
+
+[dev-dependencies]
+nocap = { path = "../../../nocap", features = ["std"] }
