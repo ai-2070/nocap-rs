@@ -2,7 +2,7 @@
 
 [`net/receiver_laws.rs`](../net/receiver_laws.rs) states them; `scripts/net-laws.sh`
 runs them against the commit of Net in [`pins.toml`](../pins.toml). They are **tested, not
-proved**: each holds on the values tried.
+proved**: each holds on the values tried. [Some of what they say is also proved](net-proofs.md).
 
 | Law | Says |
 |---|---|

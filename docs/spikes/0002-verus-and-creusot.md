@@ -1,7 +1,8 @@
 # Spike: can Verus or Creusot verify Net's capability-part receiver?
 
 The question [the Aeneas spike](0001-aeneas-on-cap-part.md) left open, on the same commit of
-Net, 2026-12-24 to 26. Versions are in [`pins.toml`](../../pins.toml).
+Net, 2026-12-24 to 26. Versions are in [`pins.toml`](../../pins.toml). This is the state at the
+end of the spike; [what is proved now](../net-proofs.md) goes further.
 
 **Answer: Verus, yes.** It reads everything `CapPartReceiver::receive` runs, after small edits,
 and it has proved a first theorem about `apply_record`. Creusot reads more of the code

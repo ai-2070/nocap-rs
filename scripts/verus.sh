@@ -10,10 +10,12 @@ set -euo pipefail
 root=$PWD
 WORK=${WORK:-$root/target/verus}
 crates=$WORK/net/net/crates/net
-# Everything `receive` runs. The body of any other function of the module is assumed.
+# Everything `receive` runs, the other methods that change a receiver, and the checks of the
+# decoder. The body of any other function of the module is assumed.
 PROVED="receive receive_inner expire_partials evict_stream start_era apply_record apply_slice refuse_record touch
   update_completeness supersede_partials remove_partial drop_partial partial_count new lapsed insert_entry remove_entry
-  is_stale compute_complete get set arrive clear is_full contains clamp_expiry unix_secs eq"
+  is_stale compute_complete get set arrive clear is_full contains clamp_expiry unix_secs eq tick forget_peer forget_origin with_interest take_events
+  header.decode header.validate header.slice_count_for header.offset header.data_len header.read"
 pin() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" "$root/pins.toml"; }
 case $(uname -s) in Linux) os=x86-linux exe= ;; *) os=x86-win exe=.exe ;; esac
 RUSTUP_TOOLCHAIN=$(pin verus_rust); export RUSTUP_TOOLCHAIN
@@ -37,7 +39,7 @@ setup() {
   mkdir -p "$WORK/alone"; cp -r "$crates/wire/src/cap_part" "$WORK/alone/"; rm "$WORK"/alone/cap_part/*tests.rs
   patch -s -p1 -d "$WORK/alone" < "$root/verus/annotate.patch"
   patch -s -p1 -d "$WORK/alone" < "$root/verus/alone.patch"
-  cp "$root"/verus/{lib,models,lemmas,counter}.rs "$WORK/alone/"
+  cp "$root"/verus/{lib,models,lemmas,counter,fencing}.rs "$WORK/alone/"
   CARGO_TARGET_DIR=$WORK/deps cargo build -q --locked --manifest-path "$root/verus/deps/Cargo.toml"
   rm -f "$WORK"/libs/*
   find "$WORK/deps" -type f \( -name '*.rlib' -o -name '*.rmeta' \) ! -name 'libdeps*' ! -name metadata.rmeta -exec cp {} "$WORK/libs/" \;
@@ -65,7 +67,8 @@ prove() {
   else echo "NOT PROVED   $(result prove)"; grep -A12 '^error' "$WORK/log/prove.log" | head -80; return 1; fi
 }
 
-# name | functions to verify | sed expression on receiver.rs
+# name | functions to verify | sed expression on the receiver, the decoder and the theorem.
+# The theorem in fencing.rs is verified every time.
 mutations() {
   cat <<'LIST'
 stale-records-apply|apply_record|s/if state.is_stale(&key, version) {/if false {/
@@ -83,12 +86,18 @@ refresh-renews-version|receive_inner|s/entry.expiry = entry.expiry.max(expiry);/
 part-counted-twice|set|s/(1 << (i % 64)) == 0 {/(1 << (i % 64)) != 1 {/
 evicted-partials-stay|evict_stream|s/^            self.remove_partial(id);/            {}/
 slices-of-any-count|receive_inner|s/if p.slice_count != framing.slice_count/if false/
+tick-drops-stream-in-use|tick|s/&& !self.partials.keys().any(/\&\& self.partials.keys().any(/
+forgotten-partials-stay|forget_origin|s/^            self.remove_partial(id);/            {}/
+part-number-unchecked|header.decode|s/ || header.part_number >= header.part_count//
+slice-index-unchecked|header.validate|s/if self.slice_index >= self.slice_count/if false/
+theorem-without-lapse|unix_secs|s/==> !(#.trigger. calls.i.).reopens(states.i., s)$/==> (#[trigger] calls[i]) == calls[i]/
+theorem-too-strong|unix_secs|s/version_of(k).0 >= b.streams/version_of(k).0 > b.streams/
 LIST
 }
 mutant() {
   local name=$1 what=$2 edit=$3 dir=$WORK/mutant-$1 r
-  rm -rf "$dir"; cp -r "$WORK/alone" "$dir"; sed -i "$edit" "$dir/cap_part/receiver.rs"
-  if cmp -s "$dir/cap_part/receiver.rs" "$WORK/alone/cap_part/receiver.rs"; then echo "NOT APPLIED  $name"; return 1; fi
+  rm -rf "$dir"; cp -r "$WORK/alone" "$dir"; sed -i "$edit" "$dir"/{fencing,cap_part/receiver,cap_part/header}.rs
+  if diff -rq "$dir" "$WORK/alone" > /dev/null; then echo "NOT APPLIED  $name"; return 1; fi
   run "mutant-$name" "$dir" $what || true; r=$(result "mutant-$name"); rm -rf "$dir"
   # It must be read, and fail in more than the canary.
   if [ "$r" = "not read" ] || only_canary "mutant-$name"; then echo "MISSED       $name ($r)"; return 1; fi

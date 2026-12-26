@@ -1,0 +1,79 @@
+# What is proved about Net's capability-part receiver
+
+[Verus](https://github.com/verus-lang/verus) proves the statements below about the code of
+`CapPartReceiver` at the commit of Net in [`pins.toml`](../pins.toml), after the edits in
+[`annotate.patch`](../verus/annotate.patch). They hold for every input and every receiver, not
+only for the values the [laws](net-laws.md) try.
+
+    bash scripts/verus.sh setup
+    bash scripts/verus.sh prove      # the proof
+    bash scripts/verus.sh mutants    # 21 broken versions; the proof has to fail for each
+    bash scripts/verus.sh same       # Net's tests and the laws on the edited receiver
+
+## The theorems
+
+**Any sequence of calls** (`any_calls` in [`fencing.rs`](../verus/fencing.rs)). Take a receiver,
+a stream, and any parts, ticks and forgets in any order, with any losses and repeats. As long as
+the stream stays held, and no part of an older era arrives after everything known of the stream
+has expired:
+
+- the era of the stream does not go back;
+- the stream holds no entry of an older era that it did not hold, at that version, at the start.
+
+**One part** (the contract of `receive`):
+
+- **Fencing.** While anything held of a stream has not expired, a part of an older era is not
+  accepted and changes no entry, tombstone or refusal of the stream.
+- **No going back.** Otherwise, an entry held afterwards was held before at the same version, or
+  has the version of the part, and that is newer than the version of the entry, tombstone or
+  refusal that was known.
+- **Other streams** may be evicted to make room. If they are still held, nothing known of them
+  has changed.
+- It does not panic.
+
+**The invariant.** It holds for a new receiver and after every method that changes one: the byte
+count is right and within its budget, entries and tombstones are within theirs, the part bitmaps
+count right, every unfinished entry belongs to a tracked revision of the standing era, and the
+era sweep has run if it was due.
+
+**Decoding.** A part that `Part::decode` accepts has its part number and slice index in range,
+which `receive` requires.
+
+## What the proofs do not say
+
+- **A removed entry can come back within an era**, once its tombstone is gone: see below.
+- After a stream is evicted, forgotten or idle for long enough, nothing is remembered of it, and
+  an older era can start.
+- That a part is what the origin signed. The caller checks signatures.
+- That the loops in `receive_inner` and `apply_slice` end.
+- Completeness, the `Want`s, the limits per peer, and everything about the emitter.
+- That the edited receiver behaves as Net's. Net's 47 `cap_part` tests and the 13 laws pass on
+  it, which is evidence, not proof.
+
+## What they rest on
+
+- Verus, its solver, and its contracts for the standard library.
+- The contracts in [`models.rs`](../verus/models.rs), written by hand: `Bytes`, some of `Option`,
+  `mem::take`, `div_ceil`, `split_first_chunk`, `HashMap::get_mut` and `retain`, `or_default`,
+  parts of `VecDeque`, `BTreeSet::first`. A wrong one can make a false theorem pass.
+- The derived `Hash` of the three key types is deterministic and agrees with `==`, and the
+  derived `Ord` of the two that are sorted is a total order.
+- The counters of events do not reach 2^64.
+- The profile leaves room in a `usize`: `max_stream_bytes` is at most half of `usize::MAX`, and
+  `max_parts_per_stream` at least 65,535 below it.
+- `EntryRecord::decode_exact`, `EntryRecord::entry_key`, `Part::is_refresh`, `read_header` and
+  `decode_records` return without a panic. Nothing else is used about them.
+
+`prove` refuses a proof that contains `admit` or `assume`, and requires the canary, a proof of
+`false`, to fail. That would show most contradictions among the assumptions, not all.
+
+## Found while proving
+
+**At the entry cap, a removed entry can come back.** When a stream is full and a tombstone
+arrives for an entry it does not hold, the receiver drops its refusal of that entry and does not
+remember the tombstone. If room appears and an older revision with that entry arrives late, the
+entry is taken in. The stream then reports itself complete, and refreshes keep extending the
+entry. A test without nocap shows it on Net's unmodified code: with a cap of one entry the
+removed entry is held, with a cap of eight it is not. The comment in `apply_record` says the
+tombstone is not remembered; it does not mention this. Not reported to Net yet; Net's code was
+not changed.

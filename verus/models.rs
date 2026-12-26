@@ -21,6 +21,8 @@ pub assume_specification<T, U, F: FnOnce(T) -> U> [Option::<T>::map_or] (o: Opti
     requires o is Some ==> f.requires((o->0,)),
     ensures o is None ==> r == d, o is Some ==> f.ensures((o->0,), r);
 pub assume_specification<T: Default> [std::mem::take] (x: &mut T) -> (r: T) ensures r == *old(x), T::default.ensures((), *final(x));
+pub assume_specification<T, const N: usize> [<[T]>::split_first_chunk::<N>] (s: &[T]) -> (r: Option<(&[T; N], &[T])>)
+    ensures r is Some <==> s@.len() >= N, r matches Some((a, b)) ==> a@ == s@.take(N as int) && b@ == s@.skip(N as int);
 pub assume_specification [usize::div_ceil] (a: usize, b: usize) -> (r: usize) requires b != 0 ensures r == (a + b - 1) / b as int;
 
 pub open spec fn get_mut_ensures<Key: Borrow<Q> + Hash + Eq, Value, S: BuildHasher, A: Allocator, Q: Hash + Eq + ?Sized>(

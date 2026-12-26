@@ -20,11 +20,11 @@ fn max_is_an_upper_bound(a: u64, b: u64) -> bool {
 Exit status is 0 only if every law is tested and there is at least one.
 
 **`cargo nocap` does not prove anything yet.** Outside it, a script has
-[Verus](https://github.com/verus-lang/verus) prove a first theorem about a state machine in
-[Net](https://github.com/ai-2070/net): applying a record never rolls an entry back to an
-older version. [The spike](docs/spikes/0002-verus-and-creusot.md) says what that rests on
-and what is still open. Verus is the engine the [plan](docs/plans/0001-foundation.md) builds on; Aeneas and Lean, the first choice, could not read
-[the same code](docs/spikes/0001-aeneas-on-cap-part.md).
+[Verus](https://github.com/verus-lang/verus) prove generation fencing for a state machine in
+[Net](https://github.com/ai-2070/net): whatever parts arrive in whatever order, a stream does not
+go back to an older era while anything it holds is still valid.
+[What is proved](docs/net-proofs.md) says so exactly, and what it rests on. The
+[plan](docs/plans/0001-foundation.md) is to bring this into `cargo nocap check`.
 
 ## Use
 
