@@ -23,7 +23,7 @@ Exit status is 0 only if every law is tested and there is at least one.
 [Verus](https://github.com/verus-lang/verus) prove a first theorem about a state machine in
 [Net](https://github.com/ai-2070/net): applying a record never rolls an entry back to an
 older version. [The spike](docs/spikes/0002-verus-and-creusot.md) says what that rests on
-and what is still open. Aeneas and Lean, the first plan, could not read
+and what is still open. Verus is the engine the [plan](docs/plans/0001-foundation.md) builds on; Aeneas and Lean, the first choice, could not read
 [the same code](docs/spikes/0001-aeneas-on-cap-part.md).
 
 ## Use
