@@ -245,6 +245,7 @@ impl Reader<'_> {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut docs: Vec<String> = Vec::new();
         let mut paths: Vec<String> = Vec::new();
+        let mut test_only = false;
         let mut i = 0;
         while i < tokens.len() {
             let line = tokens[i].span().start().line;
@@ -253,6 +254,7 @@ impl Reader<'_> {
                     Some(text) => docs.push(text),
                     None => {
                         paths.extend(path(&attribute));
+                        test_only |= attribute.to_string().replace(' ', "") == "cfg(test)";
                         self.attribute(attribute, &tokens[after..], line);
                     }
                 }
@@ -313,6 +315,8 @@ impl Reader<'_> {
                         self.assume(Kind::Unread, what, line);
                     }
                 }
+                // Verus does not see the tests, and their files may be left out.
+                "mod" if is(tokens.get(i + 2), ";") && test_only => {}
                 "mod" if is(tokens.get(i + 2), ";") => {
                     if let Some(TokenTree::Ident(name)) = next {
                         self.outside(&name.to_string(), &paths, scope, line);
@@ -343,6 +347,7 @@ impl Reader<'_> {
             // The paths are for the next item only.
             if !matches!(word.as_str(), "pub" | "unsafe") {
                 paths.clear();
+                test_only = false;
             }
             i += 1;
         }
@@ -832,7 +837,7 @@ mod tests {
         let source = package(
             &[(
                 "src/lib.rs",
-                "mod a; #[path = \"b.rs\"] mod c; include!(concat!(\"x\"));",
+                "#[cfg(test)] mod t; mod a; #[path = \"b.rs\"] mod c; include!(concat!(\"x\"));",
             )],
             &[],
         );
