@@ -143,9 +143,11 @@
  
 --- a/cap_part/record.rs
 +++ b/cap_part/record.rs
-@@ -75,6 +75,7 @@
+@@ -74,7 +74,9 @@
+     }
  }
  
++vstd::prelude::verus! { broadcast use crate::models::key_eqs; }
  /// The domain string of [`EntryKey::derive`].
 +#[verifier::external_body]
  pub const ENTRY_KEY_DOMAIN: &[u8] = b"net.cap.entry.v1";

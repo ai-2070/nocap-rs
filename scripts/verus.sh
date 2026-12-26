@@ -10,7 +10,10 @@ set -euo pipefail
 root=$PWD
 WORK=${WORK:-$root/target/verus}
 crates=$WORK/net/net/crates/net
-PROVED="insert_entry remove_entry is_stale supersede_partials remove_partial drop_partial refuse_record apply_record"
+# Everything `receive` runs. The body of any other function of the module is assumed.
+PROVED="receive receive_inner expire_partials evict_stream start_era apply_record apply_slice refuse_record touch
+  update_completeness supersede_partials remove_partial drop_partial partial_count new lapsed insert_entry remove_entry
+  is_stale compute_complete get set arrive clear is_full contains clamp_expiry unix_secs eq"
 pin() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" "$root/pins.toml"; }
 case $(uname -s) in Linux) os=x86-linux exe= ;; *) os=x86-win exe=.exe ;; esac
 RUSTUP_TOOLCHAIN=$(pin verus_rust); export RUSTUP_TOOLCHAIN
@@ -34,7 +37,7 @@ setup() {
   mkdir -p "$WORK/alone"; cp -r "$crates/wire/src/cap_part" "$WORK/alone/"; rm "$WORK"/alone/cap_part/*tests.rs
   patch -s -p1 -d "$WORK/alone" < "$root/verus/annotate.patch"
   patch -s -p1 -d "$WORK/alone" < "$root/verus/alone.patch"
-  cp "$root"/verus/{lib,models,counter}.rs "$WORK/alone/"
+  cp "$root"/verus/{lib,models,lemmas,counter}.rs "$WORK/alone/"
   CARGO_TARGET_DIR=$WORK/deps cargo build -q --locked --manifest-path "$root/verus/deps/Cargo.toml"
   rm -f "$WORK"/libs/*
   find "$WORK/deps" -type f \( -name '*.rlib' -o -name '*.rmeta' \) ! -name 'libdeps*' ! -name metadata.rmeta -exec cp {} "$WORK/libs/" \;
@@ -56,32 +59,43 @@ result() { grep -oE '[0-9]+ verified, [0-9]+ errors' "$WORK/log/$1.log" || echo 
 only_canary() { [[ $(result "$1") == *", 1 errors" ]] && grep -q 'proof fn canary() ensures false' "$WORK/log/$1.log"; }
 
 prove() {
+  if grep -nE '\b(admit|assume)\(' -r "$WORK/alone"; then echo "NOT PROVED   something is taken for granted"; return 1; fi
   run prove "$WORK/alone" $PROVED || true
   if only_canary prove; then echo "proved       $(result prove), the error being the canary"
   else echo "NOT PROVED   $(result prove)"; grep -A12 '^error' "$WORK/log/prove.log" | head -80; return 1; fi
 }
 
-# name | sed expression on receiver.rs
+# name | functions to verify | sed expression on receiver.rs
 mutations() {
   cat <<'LIST'
-stale-records-apply|s/if state.is_stale(&key, version) {/if false {/
-stale-off-by-one|s/{ (e.era, e.revision) >= version }/{ (e.era, e.revision) > version }/
-bytes-not-counted|s/self.held_bytes -= old.body.len();/{}/
-no-byte-cap|s/if over_count || over_bytes {/if over_count {/
-wrong-version|s/^                    revision,$/                    revision: 0,/
+stale-records-apply|apply_record|s/if state.is_stale(&key, version) {/if false {/
+stale-off-by-one|is_stale|s/{ (e.era, e.revision) >= version }/{ (e.era, e.revision) > version }/
+bytes-not-counted|insert_entry|s/self.held_bytes -= old.body.len();/{}/
+no-byte-cap|apply_record|s/if over_count || over_bytes {/if over_count {/
+wrong-version|apply_record|s/^                    revision,$/                    revision: 0,/
+no-fence|receive_inner|s/if !lapsed {/if false {/
+lapse-ignores-entries|lapsed|s/&& entries.all(/\&\& true || entries.all(/
+older-era-ignored|receive_inner|s/if header.era < era => {/if header.era + 1 < era => {/
+older-era-keeps-entries|start_era|s/^        if lower {/        if false {/
+sweep-takes-current-era|update_completeness|s/x.1.era < era })/x.1.era <= era })/
+sweep-not-recorded|update_completeness|s/state.swept = true;/state.swept = false;/
+refresh-renews-version|receive_inner|s/entry.expiry = entry.expiry.max(expiry);/entry.revision = header.revision;/
+part-counted-twice|set|s/(1 << (i % 64)) == 0 {/(1 << (i % 64)) != 1 {/
+evicted-partials-stay|evict_stream|s/^            self.remove_partial(id);/            {}/
+slices-of-any-count|receive_inner|s/if p.slice_count != framing.slice_count/if false/
 LIST
 }
 mutant() {
-  local name=$1 edit=$2 dir=$WORK/mutant-$1 r
+  local name=$1 what=$2 edit=$3 dir=$WORK/mutant-$1 r
   rm -rf "$dir"; cp -r "$WORK/alone" "$dir"; sed -i "$edit" "$dir/cap_part/receiver.rs"
   if cmp -s "$dir/cap_part/receiver.rs" "$WORK/alone/cap_part/receiver.rs"; then echo "NOT APPLIED  $name"; return 1; fi
-  run "mutant-$name" "$dir" $PROVED || true; r=$(result "mutant-$name"); rm -rf "$dir"
+  run "mutant-$name" "$dir" $what || true; r=$(result "mutant-$name"); rm -rf "$dir"
   # It must be read, and fail in more than the canary.
   if [ "$r" = "not read" ] || only_canary "mutant-$name"; then echo "MISSED       $name ($r)"; return 1; fi
   echo "caught       $name ($r)"
 }
 mutants() {
-  mutations | tr '\n' '\0' | xargs -0 -P 4 -I{} bash -c 'IFS="|" read -r name edit <<< "$1"; bash "$0" mutant "$name" "$edit"' "$root/scripts/verus.sh" {}
+  mutations | tr '\n' '\0' | xargs -0 -P 4 -I{} bash -c 'IFS="|" read -r name what edit <<< "$1"; bash "$0" mutant "$name" "$what" "$edit"' "$root/scripts/verus.sh" {}
 }
 
 read_one() { run "read-$1" "$WORK/alone" "$1" || true; echo "$1: $(result "read-$1")"; }
@@ -98,10 +112,10 @@ same() {
   rm -f "$crates/rust-toolchain.toml"
   if ! grep -q '^vstd = ' "$crates/wire/Cargo.toml"; then
     patch -s -p1 -d "$src" < "$root/verus/annotate.patch"
-    cp "$root"/verus/{models,counter}.rs "$src/"; cp "$root/net/receiver_laws.rs" "$src/cap_part/"
+    cp "$root"/verus/{models,lemmas,counter}.rs "$src/"; cp "$root/net/receiver_laws.rs" "$src/cap_part/"
     sed -i "s|^\[dependencies\]\$|&\nvstd = \"=$(pin vstd)\"|; s|^\[dev-dependencies\]\$|&\nnocap = { path = \"$(native "$root/crates/nocap")\", features = [\"std\"] }|" "$crates/wire/Cargo.toml"
     sed -i 's/^#!\[deny(missing_docs)\]$/#![allow(missing_docs, unexpected_cfgs)]/' "$src/lib.rs"
-    printf '#[cfg(verus_only)]\nmod models;\nmod counter;\n' >> "$src/lib.rs"
+    printf '#[cfg(verus_only)]\nmod models;\n#[cfg(verus_only)]\nmod lemmas;\nmod counter;\n' >> "$src/lib.rs"
     printf '\n#[cfg(test)]\n#[path = "receiver_laws.rs"]\nmod laws;\n' >> "$src/cap_part/receiver.rs"
   fi
   cargo build -q -p cargo-nocap --target-dir "$WORK/nocap"

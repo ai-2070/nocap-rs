@@ -53,12 +53,14 @@ pub assume_specification<'a, Key: Borrow<Q> + Hash + Eq, Value, S: BuildHasher, 
     ensures
         hash_map_wf(old(m)) ==> hash_map_wf(final(m)),
         get_mut_ensures(old(m), final(m), k, match r { Some(v) => Some((*v, *final(v))), None => None });
-// Weaker than the truth: says what may remain, not which entries do.
 pub assume_specification<Key, Value, S, A: Allocator, F: FnMut(&Key, &mut Value) -> bool>
     [HashMap::<Key, Value, S, A>::retain::<F>] (m: &mut HashMap<Key, Value, S, A>, f: F)
+    requires forall|k: Key, v: &mut Value| old(m)@.contains_key(k) && *v == old(m)@[k] ==> #[trigger] f.requires((&k, v)),
     ensures
         hash_map_wf(old(m)) ==> hash_map_wf(final(m)),
-        final(m)@.dom().subset_of(old(m)@.dom());
+        final(m)@.dom().subset_of(old(m)@.dom()),
+        forall|k: Key| #[trigger] old(m)@.contains_key(k) ==> exists|v: &mut Value, keep: bool| #[trigger] f.ensures((&k, v), keep)
+            && *v == old(m)@[k] && keep == final(m)@.contains_key(k) && (keep ==> final(m)@[k] == *final(v));
 pub assume_specification<'a, K, V: Default> [hash_map::Entry::<'a, K, V>::or_default] (entry: hash_map::Entry<'a, K, V>) -> (value: &'a mut V)
     ensures
         entry.value() is Some ==> *value == entry.value()->0,
@@ -92,13 +94,21 @@ impl PartialEqSpecImpl for PartialId {
 pub broadcast axiom fn entry_keys_hash() ensures #[trigger] obeys_key_model::<EntryKey>();
 pub broadcast axiom fn stream_ids_hash() ensures #[trigger] obeys_key_model::<StreamId>();
 pub broadcast axiom fn partial_ids_hash() ensures #[trigger] obeys_key_model::<PartialId>();
+// ASSUMPTION: the derived Ord of the two key types that are sorted is a total order that agrees with ==.
+pub broadcast axiom fn entry_keys_order() ensures #[trigger] vstd::laws_cmp::obeys_cmp::<EntryKey>();
+pub broadcast axiom fn stream_ids_order() ensures #[trigger] vstd::laws_cmp::obeys_cmp::<StreamId>();
 pub broadcast proof fn entry_key_eq(a: &EntryKey, b: &EntryKey)
     ensures #[trigger] PartialEqSpec::eq_spec(a, b) <==> *a == *b
 { broadcast use vstd::array::axiom_array_ext_equal; if a.0@ =~= b.0@ { assert forall|i: int| 0 <= i < 8 implies a.0[i] == b.0[i] by { assert(a.0@[i] == b.0@[i]); } assert(a.0 =~= b.0); } }
 pub broadcast proof fn partial_id_eq(a: &PartialId, b: &PartialId)
     ensures #[trigger] PartialEqSpec::eq_spec(a, b) <==> *a == *b
 { entry_key_eq(&a.key, &b.key); }
-pub broadcast group keys { entry_key_eq, partial_id_eq, entry_keys_hash, stream_ids_hash, partial_ids_hash, axiom_key_model_implies_obeys_eq }
+pub broadcast proof fn stream_id_eq(a: &StreamId, b: &StreamId)
+    ensures #[trigger] PartialEqSpec::eq_spec(a, b) <==> *a == *b
+{}
+/// Used in whole modules, so that Verus knows these specs where it checks the `==` they describe.
+pub broadcast group key_eqs { entry_key_eq, stream_id_eq, partial_id_eq }
+pub broadcast group keys { entry_key_eq, partial_id_eq, entry_keys_hash, stream_ids_hash, entry_keys_order, stream_ids_order, partial_ids_hash, axiom_key_model_implies_obeys_eq }
 // ASSUMPTION: cloning Bytes gives the same bytes.
 pub assume_specification [<bytes::Bytes as Clone>::clone] (b: &bytes::Bytes) -> (r: bytes::Bytes) ensures bytes_view(&r) == bytes_view(b);
 
@@ -133,5 +143,6 @@ pub proof fn total_nonneg(m: Map<EntryKey, Entry>) ensures total(m) >= 0 decreas
 proof fn canary() ensures false {
     broadcast use keys;
     assert(obeys_key_model::<EntryKey>()); assert(obeys_key_model::<StreamId>()); assert(obeys_key_model::<PartialId>());
+    assert(vstd::laws_cmp::obeys_cmp::<EntryKey>()); assert(vstd::laws_cmp::obeys_cmp::<StreamId>());
 }
 }

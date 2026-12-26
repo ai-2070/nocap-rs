@@ -74,5 +74,5 @@ is the engine since 2026-12-26. The rest of the plan is rewritten for it.
 - **1, done.** There is a third verdict, `untested`, for a law whose condition no case met.
 - **2, done**, as an overlay in `net/`, not on a branch of Net. See
   [the laws](../net-laws.md).
-- **3, begun.** `apply_record` and the seven functions it is built on are proved.
+- **3, done.** The contract is on `receive` in [`annotate.patch`](../../verus/annotate.patch).
 - **4 to 6, not started.**

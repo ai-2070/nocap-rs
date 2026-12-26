@@ -10,4 +10,6 @@ mod protocol {
 }
 #[cfg(verus_only)]
 mod models;
+#[cfg(verus_only)]
+mod lemmas;
 mod counter;
