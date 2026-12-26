@@ -52,11 +52,14 @@
 
 - **0, done: the answer is no.** Aeneas does not translate the receiver without a rewrite, so
   the plan's stop applies to milestones 3 to 6. See
-  [the spike](../spikes/0001-aeneas-on-cap-part.md). The engine has to be chosen again.
+  [the spike](../spikes/0001-aeneas-on-cap-part.md). [A second spike](../spikes/0002-verus-and-creusot.md)
+  tried Verus and Creusot and recommends Verus. The choice is not made.
 - **1, done.** There is a third verdict, `untested`, for a law whose condition no case met.
 - **2, done**, as an overlay in `net/`, not on a branch of Net. See
   [the laws](../net-laws.md).
-- **3 to 6, not started.** Nothing is proved, and `cargo nocap check` does not exist.
+- **3 to 6, not started.** They are written for Lean and need rewriting for another engine.
+  The second spike proved one theorem with Verus, by a script. `cargo nocap check` does not
+  exist.
 
 Where the build differs: there is no `doctor` command and no `lean/`, since both depend on
 the engine. The spike ran in GitHub Actions and in a container; there is no driver for it.

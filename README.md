@@ -19,9 +19,12 @@ fn max_is_an_upper_bound(a: u64, b: u64) -> bool {
 
 Exit status is 0 only if every law is tested and there is at least one.
 
-**There are no proofs yet.** The plan was to have Aeneas and Lean prove the laws. The first
-target, a state machine in [Net](https://github.com/ai-2070/net), turned out to be out of
-reach for that: see [the spike](docs/spikes/0001-aeneas-on-cap-part.md).
+**`cargo nocap` does not prove anything yet.** Outside it, a script has
+[Verus](https://github.com/verus-lang/verus) prove a first theorem about a state machine in
+[Net](https://github.com/ai-2070/net): applying a record never rolls an entry back to an
+older version. [The spike](docs/spikes/0002-verus-and-creusot.md) says what that rests on
+and what is still open. Aeneas and Lean, the first plan, could not read
+[the same code](docs/spikes/0001-aeneas-on-cap-part.md).
 
 ## Use
 
@@ -44,3 +47,8 @@ On Linux:
     bash scripts/net-laws.sh setup
     bash scripts/net-laws.sh test
     bash scripts/net-laws.sh mutants
+
+The proof, on Linux or in Git Bash, with the Rust version `verus_rust` in `pins.toml`:
+
+    bash scripts/verus.sh setup
+    bash scripts/verus.sh prove
