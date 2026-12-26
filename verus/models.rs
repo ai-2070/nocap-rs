@@ -141,7 +141,9 @@ pub proof fn total_insert(m: Map<EntryKey, Entry>, k: EntryKey, e: Entry)
 pub proof fn total_nonneg(m: Map<EntryKey, Entry>) ensures total(m) >= 0 decreases m.dom().len()
 { if m.dom().len() > 0 { total_nonneg(m.remove(m.dom().choose())) } }
 
-// Must FAIL to verify: if it passes, the assumptions contradict each other.
+// Must FAIL to verify: if it passes, the assumptions contradict each other. `cargo nocap check`
+// runs it by itself.
+#[cfg(nocap_canary)]
 proof fn canary() ensures false {
     broadcast use keys;
     assert(obeys_key_model::<EntryKey>()); assert(obeys_key_model::<StreamId>()); assert(obeys_key_model::<PartialId>());

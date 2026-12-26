@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        what: [prove, mutants, read, same]
+        what: [prove, tool, mutants, read, same]
     steps:
       - uses: actions/checkout@v4
       - run: rustup toolchain install "$(sed -n 's/^verus_rust = "\(.*\)"/\1/p' pins.toml)" --profile minimal

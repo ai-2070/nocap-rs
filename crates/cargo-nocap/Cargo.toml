@@ -1,6 +1,6 @@
 [package]
 name = "cargo-nocap"
-description = "Run the laws of a crate: cargo nocap test."
+description = "Run the laws of a crate and check its proofs: cargo nocap test, cargo nocap check."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,6 +9,8 @@ repository.workspace = true
 
 [dependencies]
 nocap = { path = "../nocap", version = "0.1.0", features = ["std"] }
+proc-macro2 = { version = "1.0.109", features = ["span-locations"] }
+serde_json = "1.0.157"
 
 [lints]
 workspace = true

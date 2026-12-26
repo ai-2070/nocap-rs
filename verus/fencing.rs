@@ -99,7 +99,7 @@ fn any_calls(rx: &mut CapPartReceiver, calls: Vec<Call<'_>>, Ghost(s): Ghost<Str
     Ghost(states)
 }
 
-/// The same from a new receiver: whatever the calls, the invariant holds.
+/// THEOREM. The invariant holds for a new receiver, and still does after any calls in any order.
 fn from_new(profile: ReceiverProfile, calls: Vec<Call<'_>>) -> (rx: CapPartReceiver)
     requires profile.fits_usize(),
         forall|i: int| 0 <= i < calls@.len() ==> (#[trigger] calls@[i] matches Call::Receive { part, .. } ==> part.in_range()),

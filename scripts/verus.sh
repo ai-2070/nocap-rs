@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Prove things about Net's capability-part receiver with Verus.
 #   verus.sh setup     fetch Verus and the pinned Net, apply verus/*.patch
-#   verus.sh prove     verify the functions in $PROVED; the canary must fail
+#   verus.sh prove     `cargo nocap check` on the functions in $PROVED
+#   verus.sh tool      test `cargo nocap check` itself with the real Verus
 #   verus.sh mutants   break the proved code in known ways; the proof must fail
 #   verus.sh read      which of the receiver's functions does Verus read?
 #   verus.sh same      Net's own tests and nocap's laws on the patched receiver
@@ -11,11 +12,13 @@ root=$PWD
 WORK=${WORK:-$root/target/verus}
 crates=$WORK/net/net/crates/net
 # Everything `receive` runs, the other methods that change a receiver, and the checks of the
-# decoder. The body of any other function of the module is assumed.
+# decoder.
 PROVED="receive receive_inner expire_partials evict_stream start_era apply_record apply_slice refuse_record touch
   update_completeness supersede_partials remove_partial drop_partial partial_count new lapsed insert_entry remove_entry
   is_stale compute_complete get set arrive clear is_full contains clamp_expiry unix_secs eq tick forget_peer forget_origin with_interest take_events
   header.decode header.validate header.slice_count_for header.offset header.data_len header.read"
+# What those use without a proof of its body. `prove` keeps every other function out of the proof.
+ASSUMED="default header.read_header header.is_refresh record.decode_exact record.entry_key record.decode_records"
 pin() { sed -n "s/^$1 = \"\(.*\)\"/\1/p" "$root/pins.toml"; }
 case $(uname -s) in Linux) os=x86-linux exe= ;; *) os=x86-win exe=.exe ;; esac
 RUSTUP_TOOLCHAIN=$(pin verus_rust); export RUSTUP_TOOLCHAIN
@@ -57,14 +60,17 @@ run() {
   rm -rf "$dir"; return $code
 }
 result() { grep -oE '[0-9]+ verified, [0-9]+ errors' "$WORK/log/$1.log" || echo "not read"; }
-# Everything verifies but the canary, which has to fail: it states that false is true.
-only_canary() { [[ $(result "$1") == *", 1 errors" ]] && grep -q 'proof fn canary() ensures false' "$WORK/log/$1.log"; }
-
+# Its own tests, on small crates with known verdicts.
+tool() {
+  NOCAP_VERUS_DIR=$(native "$WORK/verus-$os") cargo test -p cargo-nocap --test check -- --include-ignored
+}
 prove() {
-  if grep -nE '\b(admit|assume)\(' -r "$WORK/alone"; then echo "NOT PROVED   something is taken for granted"; return 1; fi
-  run prove "$WORK/alone" $PROVED || true
-  if only_canary prove; then echo "proved       $(result prove), the error being the canary"
-  else echo "NOT PROVED   $(result prove)"; grep -A12 '^error' "$WORK/log/prove.log" | head -80; return 1; fi
+  local dir=$WORK/check
+  rm -rf "$dir"; mkdir -p "$dir"; cp "$root"/verus/package/Cargo.{toml,lock} "$dir/"; cp -r "$WORK/alone" "$dir/src"
+  py "$(native "$root/verus/only.py")" "$(native "$dir/src")" $PROVED --assume $ASSUMED
+  cargo build -q -p cargo-nocap --target-dir "$WORK/nocap"
+  NOCAP_VERUS_DIR=$(native "$WORK/verus-$os") CARGO_TARGET_DIR=$WORK/check-target "$WORK/nocap/debug/cargo-nocap$exe" \
+    nocap check --manifest-path "$(native "$dir/Cargo.toml")" --locked "$@" -- --no-external-by-default --multiple-errors 20
 }
 
 # name | functions to verify | sed expression on the receiver, the decoder and the theorem.
@@ -99,8 +105,7 @@ mutant() {
   rm -rf "$dir"; cp -r "$WORK/alone" "$dir"; sed -i "$edit" "$dir"/{fencing,cap_part/receiver,cap_part/header}.rs
   if diff -rq "$dir" "$WORK/alone" > /dev/null; then echo "NOT APPLIED  $name"; return 1; fi
   run "mutant-$name" "$dir" $what || true; r=$(result "mutant-$name"); rm -rf "$dir"
-  # It must be read, and fail in more than the canary.
-  if [ "$r" = "not read" ] || only_canary "mutant-$name"; then echo "MISSED       $name ($r)"; return 1; fi
+  if [[ $r == "not read" || $r == *", 0 errors" ]]; then echo "MISSED       $name ($r)"; return 1; fi
   echo "caught       $name ($r)"
 }
 mutants() {

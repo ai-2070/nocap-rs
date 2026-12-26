@@ -6,7 +6,7 @@
 only for the values the [laws](net-laws.md) try.
 
     bash scripts/verus.sh setup
-    bash scripts/verus.sh prove      # the proof
+    bash scripts/verus.sh prove      # the proof: `cargo nocap check` on the edited receiver
     bash scripts/verus.sh mutants    # 21 broken versions; the proof has to fail for each
     bash scripts/verus.sh same       # Net's tests and the laws on the edited receiver
 
@@ -52,6 +52,9 @@ which `receive` requires.
 
 ## What they rest on
 
+`prove` lists every one of these with its place in the source. It lists a little too much rather
+than too little: `missing_ranges` and `revision_wants` are there, but outside the proof.
+
 - Verus, its solver, and its contracts for the standard library.
 - The contracts in [`models.rs`](../verus/models.rs), written by hand: `Bytes`, some of `Option`,
   `mem::take`, `div_ceil`, `split_first_chunk`, `HashMap::get_mut` and `retain`, `or_default`,
@@ -62,10 +65,12 @@ which `receive` requires.
 - The profile leaves room in a `usize`: `max_stream_bytes` is at most half of `usize::MAX`, and
   `max_parts_per_stream` at least 65,535 below it.
 - `EntryRecord::decode_exact`, `EntryRecord::entry_key`, `Part::is_refresh`, `read_header` and
-  `decode_records` return without a panic. Nothing else is used about them.
+  `decode_records` return without a panic, and so does the default `KindInterest`. Nothing else is
+  used about them, nor about the values of three constants. Every other function without a proof
+  is kept out: Verus refuses a proof that uses one.
 
-`prove` refuses a proof that contains `admit` or `assume`, and requires the canary, a proof of
-`false`, to fail. That would show most contradictions among the assumptions, not all.
+Nothing counts as proved if the source contains `admit` or `assume`, or if the canary, a proof
+of `false`, passes. A failing canary rules out most contradictions among the assumptions, not all.
 
 ## Found while proving
 
@@ -75,5 +80,6 @@ remember the tombstone. If room appears and an older revision with that entry ar
 entry is taken in. The stream then reports itself complete, and refreshes keep extending the
 entry. A test without nocap shows it on Net's unmodified code: with a cap of one entry the
 removed entry is held, with a cap of eight it is not. The comment in `apply_record` says the
-tombstone is not remembered; it does not mention this. Not reported to Net yet; Net's code was
+tombstone is not remembered; the one on `refuse_record` says that an older record cannot come
+back. Not reported to Net yet; Net's code was
 not changed.

@@ -37,10 +37,13 @@
  impl<'a> Part<'a> {
      /// Decode one part.
      ///
-@@ -183,6 +188,7 @@
+@@ -183,6 +188,10 @@
      /// framing is inconsistent or whose data length disagrees with it,
      /// an unsliced part with no records, a record that straddles the
      /// end of the payload.
++    ///
++    /// THEOREM. A part this accepts has its part number and its slice index in range, which
++    /// `receive` requires. This does not panic.
 +    #[verus_spec(r => ensures r is Ok ==> r->Ok_0.in_range())]
      pub fn decode(bytes: &'a [u8]) -> Result<Self, PartError> {
          if bytes.len() > MAX_PART_BYTES {
@@ -717,7 +720,7 @@
      }
  
      /// The stream's current era and the highest revision of it named.
-@@ -827,15 +1219,20 @@
+@@ -827,15 +1219,25 @@
      pub fn partial_bytes(&self) -> usize {
          self.partials
              .values()
@@ -730,6 +733,11 @@
      /// Take in one **verified** part, delivered by session peer `peer`,
      /// from the origin whose node id is `origin`.
 -    pub fn receive(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
++    ///
++    /// THEOREM. While anything known of a stream has not expired, a part of an older era changes
++    /// none of it. Otherwise an entry held afterwards was held before at the same version, or has
++    /// the version of the part, and that is newer than what was known of the entry. This does not
++    /// panic, and it keeps the invariant.
 +    pub fn receive(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> (verdict: PartVerdict)
 +        requires old(self).wf(), part.in_range()
 +        ensures final(self).wf(), final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
@@ -740,7 +748,7 @@
          let verdict = self.receive_inner(peer, origin, part, now);
          let counter = match verdict {
              PartVerdict::Accepted => &mut self.counters.parts_accepted,
-@@ -845,11 +1242,22 @@
+@@ -845,11 +1247,22 @@
              PartVerdict::Inconsistent => &mut self.counters.parts_inconsistent,
              PartVerdict::OverBudget => &mut self.counters.parts_over_budget,
          };
@@ -765,7 +773,7 @@
          let header = part.header;
          let stream = StreamId {
              origin,
-@@ -867,16 +1275,19 @@
+@@ -867,16 +1280,19 @@
          let expiry = self.profile.clamp_expiry(header.expiry, now);
  
          // Eras (§4, rule 5).
@@ -788,7 +796,7 @@
                  state.rank = (false, self.touches);
                  self.order.insert((state.rank, stream));
                  self.streams.insert(stream, state);
-@@ -892,6 +1303,10 @@
+@@ -892,6 +1308,10 @@
              Some(_) => {}
          }
  
@@ -799,7 +807,7 @@
          // The revision's bitmap, and whether this part is news.
          let fresh = {
              let Some(state) = self.streams.get_mut(&stream) else {
-@@ -930,47 +1345,83 @@
+@@ -930,47 +1350,83 @@
                  }
              }
          }
@@ -900,7 +908,7 @@
                  self.apply_slice(
                      peer,
                      stream,
-@@ -980,21 +1431,35 @@
+@@ -980,21 +1436,35 @@
                      (header.era, header.revision, expiry),
                      now,
                  );
@@ -939,7 +947,7 @@
              self.touches
          } else {
              state.rank.1
-@@ -1011,25 +1476,49 @@
+@@ -1011,25 +1481,49 @@
      /// ([`ReceiverProfile::max_streams`]): its partials go without a
      /// trace, its entries leave ([`RemovalReason::Evicted`]), and a
      /// complete stream reports that it no longer is.
@@ -998,7 +1006,7 @@
              self.events.push(ReceiverEvent::EntryRemoved {
                  stream,
                  key,
-@@ -1052,16 +1541,34 @@
+@@ -1052,16 +1546,34 @@
      /// until the new era's revision 0 is complete (decision 3) — unless
      /// the new era is LOWER, which is accepted only once everything held
      /// has expired, so whatever is still stored goes now.
@@ -1040,7 +1048,7 @@
          }
          let Some(state) = self.streams.get_mut(&stream) else {
              return;
-@@ -1086,8 +1593,8 @@
+@@ -1086,8 +1598,8 @@
              state.held_bytes = 0;
              state.refused.clear();
              state.refused_overflow = None;
@@ -1051,7 +1059,7 @@
              for (key, entry) in gone {
                  self.events.push(ReceiverEvent::EntryRemoved {
                      stream,
-@@ -1115,11 +1622,15 @@
+@@ -1115,11 +1627,15 @@
          era: u64,
          revision: u32,
          expiry: u32,
@@ -1069,7 +1077,7 @@
              return;
          }
          let Some(state) = self.streams.get_mut(&stream) else {
-@@ -1127,7 +1638,7 @@
+@@ -1127,7 +1643,7 @@
          };
          let version = (era, revision);
          if state.is_stale(&key, version) {
@@ -1078,7 +1086,7 @@
              return;
          }
          // A newer record of a key this receiver refused supersedes the
-@@ -1142,9 +1653,10 @@
+@@ -1142,9 +1658,10 @@
              // A tombstone for an entry never held, past the cap: there is
              // nothing to remove, and it is not remembered.
              None if at_cap => {
@@ -1090,7 +1098,7 @@
                  state.tombstones.insert(
                      key,
                      Tombstone {
-@@ -1161,20 +1673,26 @@
+@@ -1161,20 +1678,26 @@
                          reason: RemovalReason::Tombstone,
                      });
                  }
@@ -1119,7 +1127,7 @@
                      return;
                  }
                  let entry = Entry {
-@@ -1186,6 +1704,8 @@
+@@ -1186,6 +1709,8 @@
                      expiry,
                  };
                  let replaced = state.insert_entry(key, entry.clone());
@@ -1128,7 +1136,7 @@
                  self.events.push(ReceiverEvent::EntryUpserted {
                      stream,
                      key,
-@@ -1199,6 +1719,7 @@
+@@ -1199,6 +1724,7 @@
      /// Buffer one slice of a multi-part entry, folding the entry when it
      /// is whole (rules 7, 9).
      #[allow(clippy::too_many_arguments)]
@@ -1136,7 +1144,7 @@
      fn apply_slice(
          &mut self,
          peer: u64,
-@@ -1208,7 +1729,15 @@
+@@ -1208,7 +1734,15 @@
          part_number: u16,
          (era, revision, expiry): (u64, u32, u32),
          now: Now,
@@ -1153,7 +1161,7 @@
          let key = framing.entry_key;
          let version = (era, revision);
          // Rule 7: an entry over the local maximum is never buffered. It
-@@ -1216,15 +1745,15 @@
+@@ -1216,15 +1750,15 @@
          // and one inside the interest keeps the stream incomplete while
          // it stands (one outside it is skipped for that, as always).
          if framing.entry_len as usize > self.profile.max_entry_bytes {
@@ -1172,7 +1180,7 @@
              if wanted && fresh {
                  self.refuse_record(stream, key, (era, revision, expiry));
              }
-@@ -1235,11 +1764,11 @@
+@@ -1235,11 +1769,11 @@
                  return;
              };
              if state.skipped.contains(&(key, revision)) {
@@ -1186,7 +1194,7 @@
                  return;
              }
          }
-@@ -1264,21 +1793,26 @@
+@@ -1264,21 +1798,26 @@
                      if let Some(state) = self.streams.get_mut(&stream) {
                          state.skipped.insert((key, revision));
                      }
@@ -1217,7 +1225,7 @@
              self.partials.insert(
                  id,
                  Partial {
-@@ -1292,14 +1826,18 @@
+@@ -1292,14 +1831,18 @@
                      min_expiry: expiry,
                  },
              );
@@ -1236,7 +1244,7 @@
              partial.received += 1;
              partial.min_expiry = partial.min_expiry.min(expiry);
          }
-@@ -1312,14 +1850,19 @@
+@@ -1312,14 +1855,19 @@
          };
          let min_expiry = partial.min_expiry;
          let mut bytes = Vec::with_capacity(partial.entry_len as usize);
@@ -1258,7 +1266,7 @@
          }
      }
  
-@@ -1333,7 +1876,11 @@
+@@ -1333,7 +1881,11 @@
          stream: StreamId,
          key: EntryKey,
          (era, revision, expiry): (u64, u32, u32),
@@ -1271,7 +1279,7 @@
          let Some(state) = self.streams.get_mut(&stream) else {
              return;
          };
-@@ -1362,20 +1909,32 @@
+@@ -1362,20 +1914,32 @@
      }
  
      /// Drop every partial of `key` on `stream` older than `version`.
@@ -1309,7 +1317,7 @@
          let partial = self.partials.remove(&id)?;
          if let Some(queue) = self.by_peer.get_mut(&partial.owner) {
              queue.retain(|other| *other != id);
-@@ -1389,7 +1948,12 @@
+@@ -1389,7 +1953,12 @@
      /// Drop a partial. With `unreceive`, the parts it held are marked
      /// missing again — an evicted or expired partial is as if never
      /// received, so a re-request can fetch its parts again (rules 6, 10).
@@ -1323,7 +1331,7 @@
          let Some(partial) = self.remove_partial(id) else {
              return;
          };
-@@ -1403,36 +1967,60 @@
+@@ -1403,36 +1972,60 @@
              return;
          }
          if let Some(bitmap) = state.revisions.get_mut(&id.revision) {
@@ -1392,7 +1400,7 @@
          // §5: the era sweep, once per era, when revision 0 is complete.
          if !state.swept && state.revisions.get(&0).is_some_and(Bitmap::is_full) {
              state.swept = true;
-@@ -1440,11 +2028,21 @@
+@@ -1440,11 +2033,21 @@
              let mut gone: Vec<EntryKey> = state
                  .entries
                  .iter()
@@ -1417,7 +1425,7 @@
                  if let Some(entry) = state.remove_entry(&key) {
                      self.events.push(ReceiverEvent::EntryRemoved {
                          stream,
-@@ -1456,8 +2054,8 @@
+@@ -1456,8 +2059,8 @@
              }
              // Refusals of older eras the current one did not re-assert
              // leave with them.
@@ -1428,7 +1436,7 @@
                  state.refused_overflow = None;
              }
          }
-@@ -1487,27 +2085,38 @@
+@@ -1487,27 +2090,38 @@
      /// walk over every stream runs once per second (a clock step either way
      /// included), and when a dropped partial may have emptied a stream.
      /// Walking it on every 50 ms tick cost 15 ms at 20,000 origins.
@@ -1473,7 +1481,7 @@
                  if let Some(entry) = state.remove_entry(&key) {
                      self.events.push(ReceiverEvent::EntryRemoved {
                          stream,
-@@ -1517,15 +2126,20 @@
+@@ -1517,15 +2131,20 @@
                      });
                  }
              }
@@ -1497,7 +1505,7 @@
              if idle {
                  if let Some(state) = self.streams.remove(&stream) {
                      self.order.remove(&(state.rank, stream));
-@@ -1537,6 +2151,7 @@
+@@ -1537,6 +2156,7 @@
                      self.update_completeness(stream);
                  }
              }
@@ -1505,7 +1513,7 @@
          }
      }
  
-@@ -1598,37 +2213,62 @@
+@@ -1598,37 +2218,62 @@
  
      /// Drop every partial `peer` opened (its session ended). Their parts
      /// are marked missing again.
@@ -1585,7 +1593,7 @@
      }
  }
  
-@@ -1637,6 +2277,7 @@
+@@ -1637,6 +2282,7 @@
  /// [`MAX_WANT_PARTS`] parts, a long run split across several. What
  /// [`CapPartReceiver::wants`] does for every missing revision, for a
  /// caller that asks only for the revisions due.
@@ -1593,7 +1601,7 @@
  pub fn revision_wants(stream: StreamId, missing: &MissingRevision) -> Vec<Want> {
      let target = RevisionId {
          origin: stream.origin,
-@@ -1674,3 +2315,8 @@
+@@ -1674,3 +2320,8 @@
      }
      wants
  }

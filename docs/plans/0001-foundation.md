@@ -28,7 +28,7 @@ is the engine since 2026-12-26. The rest of the plan is rewritten for it.
 ## Layout
 
 - `crates/nocap`, `crates/nocap-macros`: `#[law]` and helpers.
-- `crates/cargo-nocap`: `test`, later `check`.
+- `crates/cargo-nocap`: `test` and `check`.
 - `net/`: the laws. `verus/`: the patches with the contracts, and the models of libraries.
 - `scripts/`: what runs them against the pinned commit of Net.
 
@@ -75,4 +75,7 @@ is the engine since 2026-12-26. The rest of the plan is rewritten for it.
 - **2, done**, as an overlay in `net/`, not on a branch of Net. See
   [the laws](../net-laws.md).
 - **3 and 4, done.** See [what is proved](../net-proofs.md) and what it rests on.
-- **5 and 6, not started.** 6 needs an agreement with Net.
+- **5, done.** A theorem is a function whose doc comment starts with `THEOREM`. The verdict is
+  `proved` only if nothing in the whole run fails, because Verus does not say which proofs a
+  theorem uses. The canary has a run of its own.
+- **6, not started.** It needs an agreement with Net.

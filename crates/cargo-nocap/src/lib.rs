@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod check;
+pub mod source;
+
 use nocap::{Report, Verdict};
 
 /// The prefix `#[law]` gives to the name of the test it adds.
