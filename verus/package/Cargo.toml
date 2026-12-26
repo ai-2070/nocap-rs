@@ -1,0 +1,19 @@
+# Net's module as a crate of its own, for `cargo nocap check`. scripts/verus.sh adds the source.
+[package]
+name = "cap"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata.verus]
+verify = true
+
+[dependencies]
+bytes = "1"
+blake2 = "0.11"
+vstd = "=0.0.0-2026-12-20-0236"
+
+[lints.rust]
+unexpected_cfgs = { level = "allow" }
+
+[workspace]

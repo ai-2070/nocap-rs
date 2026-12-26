@@ -1,0 +1,1612 @@
+--- a/cap_part/header.rs
++++ b/cap_part/header.rs
+@@ -23,6 +23,8 @@
+ //! and checks the layout; it never signs or verifies (it has no Ed25519
+ //! dependency) — the caller does both.
+ 
++use vstd::prelude::*;
++
+ use super::record::{decode_records, EntryKey, EntryRecord, PackedPart};
+ use super::{
+     PartError, FLAG_REFRESH, FLAG_SLICE, MAX_PART_BYTES, MAX_PART_PAYLOAD, MAX_SLICE_DATA,
+@@ -78,6 +80,7 @@
+     pub entry_len: u32,
+ }
+ 
++#[verus_verify]
+ impl SliceFraming {
+     /// The number of slices a record of `entry_len` bytes takes, or
+     /// `None` when it is not sliced (it fits one part) or needs more
+@@ -102,6 +105,7 @@
+ 
+     /// Check the framing on its own: the index is in range, the count is
+     /// the canonical one for `entry_len`.
++    #[verus_spec(r => ensures r is Ok ==> self.slice_index < self.slice_count)]
+     pub fn validate(&self) -> Result<(), PartError> {
+         if self.slice_index >= self.slice_count {
+             return Err(PartError::SliceIndexOutOfRange);
+@@ -170,9 +174,10 @@
+     pub header: PartHeader,
+     /// What the part carries.
+     pub payload: PartPayload<'a>,
+-    bytes: &'a [u8],
++    pub bytes: &'a [u8],
+ }
+ 
++#[verus_verify]
+ impl<'a> Part<'a> {
+     /// Decode one part.
+     ///
+@@ -183,6 +188,10 @@
+     /// framing is inconsistent or whose data length disagrees with it,
+     /// an unsliced part with no records, a record that straddles the
+     /// end of the payload.
++    ///
++    /// THEOREM. A part this accepts has its part number and its slice index in range, which
++    /// `receive` requires. This does not panic.
++    #[verus_spec(r => ensures r is Ok ==> r->Ok_0.in_range())]
+     pub fn decode(bytes: &'a [u8]) -> Result<Self, PartError> {
+         if bytes.len() > MAX_PART_BYTES {
+             return Err(PartError::PartTooLarge(bytes.len()));
+--- a/cap_part/mod.rs
++++ b/cap_part/mod.rs
+@@ -43,6 +43,7 @@
+     part_hop_count, renew_part, set_part_hop_count, Part, PartHeader, PartPayload, SliceFraming,
+     UnsignedPart,
+ };
++pub use receiver::PartialId;
+ pub use receiver::{
+     revision_wants, CapPartReceiver, Entry, KindInterest, MissingRevision, Now, PartVerdict,
+     ReceiverCounters, ReceiverEvent, ReceiverProfile, RemovalReason, StreamId, FLOW_PAUSE_MS,
+--- a/cap_part/receiver.rs
++++ b/cap_part/receiver.rs
+@@ -55,6 +55,23 @@
+     EntryKey, EntryKind, EntryRecord, Part, PartPayload, PartRange, RevisionId, SliceFraming, Want,
+     MAX_WANT_PARTS, MAX_WANT_RANGES,
+ };
++use vstd::prelude::*;
++#[cfg(verus_only)]
++use vstd::std_specs::hash::*;
++#[cfg(verus_only)]
++use vstd::std_specs::btree::btree_map_inv;
++#[cfg(verus_only)]
++use vstd::std_specs::iter::{filter_iter, filter_keep, IteratorSpec};
++#[cfg(verus_only)]
++use crate::models::*;
++#[cfg(verus_only)]
++use crate::lemmas::*;
++use crate::counter::bump;
++#[cfg(verus_only)]
++#[path = "../fencing.rs"]
++mod fencing;
++verus! {
++broadcast use {vstd::array::axiom_array_ext_equal, key_eqs};
+ 
+ /// The local budgets of one receiver (rule 7, decision 9). Compile-time
+ /// constants per profile; a receiver is built with one.
+@@ -106,14 +123,19 @@
+ /// [`MAX_SLICE_DATA`](super::MAX_SLICE_DATA)-byte slices is about 8,300
+ /// parts), so an era and a full replacement diff fit with room; a stream
+ /// at the cap holds 4 KiB of part bitmaps.
+-const PARTS_PER_STREAM: usize = 32_768;
++pub const PARTS_PER_STREAM: usize = 32_768;
+ 
+ /// [`ReceiverProfile::max_ttl_secs`] in every profile: a day. The
+ /// default announcement TTL is 300 s (twice the 150 s re-announce), and a
+ /// day covers any re-announce interval up to 12 hours.
+-const MAX_TTL_SECS: u32 = 86_400;
++pub const MAX_TTL_SECS: u32 = 86_400;
+ 
+ impl ReceiverProfile {
++    /// The budgets leave room to add to them in a `usize`.
++    pub open spec fn fits_usize(self) -> bool {
++        &&& 2 * self.max_stream_bytes <= usize::MAX
++        &&& self.max_parts_per_stream + u16::MAX <= usize::MAX
++    }
+     /// A native node: 16 partials per peer, 1 MiB entries, a 5 s window.
+     /// Per stream, the core's per-origin entry store budgets
+     /// (`EntryStoreLimits::DEFAULT`): 8 MiB of bodies, and 16,384 entries
+@@ -191,7 +213,8 @@
+ }
+ 
+ impl Now {
+-    fn unix_secs(self) -> u64 {
++    pub open spec fn secs(self) -> u64 { self.unix_ms / 1000 }
++    fn unix_secs(self) -> (s: u64) ensures s == self.secs() {
+         self.unix_ms / 1000
+     }
+ }
+@@ -204,6 +227,7 @@
+ 
+ impl KindInterest {
+     /// Every kind, known or not.
++    #[verifier::external_body]
+     pub const ALL: Self = Self([u64::MAX; 4]);
+ 
+     /// Only `kinds`.
+@@ -464,7 +488,7 @@
+ }
+ 
+ #[derive(Clone, Debug)]
+-struct Bitmap {
++pub struct Bitmap {
+     part_count: u16,
+     bits: Vec<u64>,
+     have: u32,
+@@ -476,8 +500,16 @@
+ }
+ 
+ impl Bitmap {
+-    fn new(part_count: u16) -> Self {
+-        Self {
++    spec fn wf(self) -> bool {
++        &&& self.bits@.len() * 64 >= self.part_count
++        &&& self.have == count(bits_of(self.bits@), self.part_count as nat)
++    }
++    spec fn full(self) -> bool { self.have == self.part_count }
++
++    fn new(part_count: u16) -> (b: Self)
++        ensures b.wf(), b.part_count == part_count, b.have == 0
++    {
++        let b = Self {
+             part_count,
+             bits: vec![0; usize::from(part_count).div_ceil(64)],
+             have: 0,
+@@ -486,17 +518,29 @@
+             flowing_ms: 0,
+             arrivals: 0,
+             highest_arrived: None,
+-        }
++        };
++        proof { zeros_none(b.bits@, part_count as nat); }
++        b
+     }
+ 
+-    fn get(&self, part: u16) -> bool {
++    fn get(&self, part: u16) -> (r: bool)
++        requires self.wf(), part < self.part_count ensures r == bit(self.bits@, part as int)
++    {
+         let i = usize::from(part);
+         self.bits[i / 64] & (1 << (i % 64)) != 0
+     }
+ 
+-    fn set(&mut self, part: u16) {
++    fn set(&mut self, part: u16)
++        requires old(self).wf(), part < old(self).part_count
++        ensures final(self).wf(), *final(self) == (Bitmap { bits: final(self).bits, have: final(self).have, ..*old(self) }),
++    {
+         let i = usize::from(part);
+         if self.bits[i / 64] & (1 << (i % 64)) == 0 {
++            proof {
++                let new = self.bits@.update(i as int / 64, self.bits@[i as int / 64] | (1u64 << ((i % 64) as u64)));
++                bit_written(self.bits@, new, i as int, true);
++                count_add(bits_of(self.bits@), bits_of(new), self.part_count as nat, i as int);
++            }
+             self.bits[i / 64] |= 1 << (i % 64);
+             self.have += 1;
+         }
+@@ -504,7 +548,10 @@
+ 
+     /// Part `part` arrived at `now_ms`: held, and counted in the
+     /// revision's flow (a part already held only moves the last arrival).
+-    fn arrive(&mut self, part: u16, now_ms: u64) {
++    fn arrive(&mut self, part: u16, now_ms: u64)
++        requires old(self).wf(), part < old(self).part_count
++        ensures final(self).wf(), final(self).part_count == old(self).part_count
++    {
+         let had = self.have;
+         self.set(part);
+         if self.have > had {
+@@ -520,20 +567,30 @@
+         self.last_arrival_ms = Some(now_ms);
+     }
+ 
+-    fn clear(&mut self, part: u16) {
++    fn clear(&mut self, part: u16)
++        requires old(self).wf(), part < old(self).part_count
++        ensures final(self).wf(), final(self).part_count == old(self).part_count, final(self).full() ==> old(self).full()
++    {
+         let i = usize::from(part);
++        proof { count_le(bits_of(self.bits@), self.part_count as nat); }
+         if self.bits[i / 64] & (1 << (i % 64)) != 0 {
++            proof {
++                let new = self.bits@.update(i as int / 64, self.bits@[i as int / 64] & !(1u64 << ((i % 64) as u64)));
++                bit_written(self.bits@, new, i as int, false);
++                count_add(bits_of(new), bits_of(self.bits@), self.part_count as nat, i as int);
++            }
+             self.bits[i / 64] &= !(1 << (i % 64));
+             self.have -= 1;
+         }
+     }
+ 
+-    fn is_full(&self) -> bool {
++    fn is_full(&self) -> (r: bool) ensures r == self.full() {
+         self.have == u32::from(self.part_count)
+     }
+ 
+     /// The runs of missing parts, ascending. Whole words that are all
+     /// held or all missing are stepped over at once.
++    #[verifier::exec_allows_no_decreases_clause]
+     fn missing_ranges(&self) -> Vec<PartRange> {
+         let count = u32::from(self.part_count);
+         let mut ranges = Vec::new();
+@@ -565,14 +622,14 @@
+ }
+ 
+ #[derive(Clone, Copy, Debug)]
+-struct Tombstone {
++pub struct Tombstone {
+     era: u64,
+     revision: u32,
+     expiry: u32,
+ }
+ 
+ #[derive(Debug)]
+-struct StreamState {
++pub struct StreamState {
+     era: u64,
+     era_from_future: bool,
+     /// The latest expiry any part of the current era carried: until it
+@@ -610,10 +667,141 @@
+ 
+ /// A stream's place in the eviction order: one holding no entry before
+ /// one that does, then the least recently touched first.
+-type Rank = (bool, u64);
++pub type Rank = (bool, u64);
+ 
+ impl StreamState {
+-    fn new(era: u64, now: Now, profile: &ReceiverProfile) -> Self {
++    pub closed spec fn version_of(self, k: EntryKey) -> (u64, u32) { (self.entries@[k].era, self.entries@[k].revision) }
++    pub closed spec fn holds(self, k: EntryKey) -> bool { self.entries@.contains_key(k) }
++    spec fn maps_ok(self) -> bool {
++        &&& hash_map_inv(&self.entries) &&& hash_map_inv(&self.tombstones) &&& hash_map_inv(&self.refused)
++    }
++    spec fn wf(self, p: ReceiverProfile) -> bool {
++        &&& self.maps_ok()
++        &&& self.held_bytes == total(self.entries@)
++        &&& self.held_bytes <= p.max_stream_bytes
++        &&& self.entries@.len() + self.tombstones@.len() <= p.max_entries_per_stream
++        &&& self.revisions_ok(p)
++        &&& self.eras_ok()
++    }
++    /// The bitmaps are consistent, and the count of tracked parts is within its budget.
++    spec fn revisions_ok(self, p: ReceiverProfile) -> bool {
++        &&& btree_map_inv(&self.revisions)
++        &&& forall|r: u32| #[trigger] self.revisions@.contains_key(r) ==> self.revisions@[r].wf()
++        &&& self.tracked_parts <= p.max_parts_per_stream
++    }
++    /// Nothing is known of an era after the stream's own.
++    spec fn eras_ok(self) -> bool {
++        &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> self.entries@[k].era <= self.era
++        &&& forall|k: EntryKey| #[trigger] self.tombstones@.contains_key(k) ==> self.tombstones@[k].era <= self.era
++        &&& forall|k: EntryKey| #[trigger] self.refused@.contains_key(k) ==> self.refused@[k].era <= self.era
++    }
++    /// The era sweep has run if it was due.
++    spec fn settled(self) -> bool { self.swept || !(self.revisions@.contains_key(0) && self.revisions@[0].full()) }
++    pub closed spec fn stands_until(self) -> u32 { self.era_seen_until }
++    /// Everything held of the stream has expired: only then is an older era taken.
++    pub closed spec fn has_lapsed(self, secs: u64) -> bool {
++        &&& self.era_seen_until <= secs
++        &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> self.entries@[k].expiry <= secs
++        &&& forall|k: EntryKey| #[trigger] self.tombstones@.contains_key(k) ==> self.tombstones@[k].expiry <= secs
++    }
++    pub closed spec fn era_of(self) -> u64 { self.era }
++    /// The same entries, tombstones and refusals, in the same era.
++    pub closed spec fn same_known(self, b: Self) -> bool {
++        &&& self.era == b.era &&& self.era_seen_until == b.era_seen_until
++        &&& self.entries@ == b.entries@ &&& self.tombstones@ == b.tombstones@ &&& self.refused@ == b.refused@
++    }
++    spec fn same_revisions(self, b: Self) -> bool {
++        &&& forall|r: u32| #[trigger] self.revisions@.contains_key(r) <==> b.revisions@.contains_key(r)
++        &&& forall|r: u32| #[trigger] b.revisions@.contains_key(r) ==> self.revisions@[r].part_count == b.revisions@[r].part_count
++    }
++    /// What the era sweep may do: entries and refusals of older eras leave, and nothing else changes.
++    spec fn swept_from(self, b: Self) -> bool {
++        &&& self.era == b.era &&& self.era_seen_until == b.era_seen_until &&& self.tombstones@ == b.tombstones@ &&& self.same_revisions(b)
++        &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> b.entries@.contains_key(k) && self.entries@[k] == b.entries@[k]
++        &&& forall|k: EntryKey| #[trigger] b.entries@.contains_key(k) ==> self.entries@.contains_key(k) || b.entries@[k].era < b.era
++        &&& forall|k: EntryKey| #[trigger] self.refused@.contains_key(k) ==> b.refused@.contains_key(k) && self.refused@[k] == b.refused@[k]
++        &&& forall|k: EntryKey| #[trigger] b.refused@.contains_key(k) ==> self.refused@.contains_key(k) || b.refused@[k].era < b.era
++    }
++    /// Taking in version `v`: an entry held now was held before at the same version, or has version
++    /// `v`, newer than all that was known of it. What made `v` old news still does.
++    pub closed spec fn advance(self, b: Self, v: (u64, u32)) -> bool {
++        &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k)
++            ==> (b.entries@.contains_key(k) && self.version_of(k) == b.version_of(k)) || (self.version_of(k) == v && !b.stale(k, v))
++        &&& forall|k: EntryKey| #[trigger] b.stale(k, v) ==> self.stale(k, v)
++    }
++    proof fn advance_advance(self, m: Self, b: Self, v: (u64, u32))
++        requires self.advance(m, v), m.advance(b, v) ensures self.advance(b, v)
++    {
++        assert forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) implies (b.entries@.contains_key(k) && self.version_of(k) == b.version_of(k))
++            || (self.version_of(k) == v && !b.stale(k, v)) by { if m.entries@.contains_key(k) {} if b.stale(k, v) { assert(m.stale(k, v)); } }
++        assert forall|k: EntryKey| #[trigger] b.stale(k, v) implies self.stale(k, v) by { assert(m.stale(k, v)); }
++    }
++    proof fn swept_advance(self, b: Self, v: (u64, u32))
++        requires self.swept_from(b), v.0 == b.era ensures self.advance(b, v)
++    {
++        assert forall|k: EntryKey| #[trigger] b.stale(k, v) implies self.stale(k, v) by { if b.entries@.contains_key(k) {} if b.refused@.contains_key(k) {} }
++    }
++    /// Era `era` has begun: a newer one keeps the entries and refusals until its sweep, an older one starts empty.
++    spec fn started_from(self, b: Self, era: u64) -> bool {
++        &&& self.era == era &&& self.era_seen_until == 0 &&& self.settled()
++        &&& self.tombstones@ == Map::<EntryKey, Tombstone>::empty() &&& self.revisions@ == Map::<u32, Bitmap>::empty()
++        &&& if era > b.era { self.entries@ == b.entries@ && self.refused@ == b.refused@ }
++            else { self.entries@ == Map::<EntryKey, Entry>::empty() && self.refused@ == Map::<EntryKey, Tombstone>::empty() }
++    }
++    /// What one part of version `v` does to a stream that was held as `b`, at unix time `secs`.
++    pub closed spec fn after_part(self, b: Self, v: (u64, u32), secs: u64, accepted: bool) -> bool {
++        // Fencing: an older era is not taken while the stream stands.
++        &&& v.0 < b.era && !b.has_lapsed(secs) ==> !accepted && self.same_known(b)
++        // Once all of it has lapsed the older era may start, with nothing of the newer one.
++        &&& v.0 < b.era && b.has_lapsed(secs) ==> self.same_known(b)
++                || self.era == v.0 && forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> self.version_of(k) == v
++        // Otherwise the era does not go back, and no entry goes back to a version older than what was known of it.
++        &&& v.0 >= b.era ==> (self.era == b.era || self.era == v.0) && self.advance(b, v)
++    }
++    /// Nothing new: the same era, and what is held was held.
++    pub closed spec fn thinned(self, b: Self) -> bool {
++        &&& self.era == b.era
++        &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) ==> b.entries@.contains_key(k) && self.version_of(k) == b.version_of(k)
++    }
++    /// The versions and bodies are the same; expiries may differ.
++    spec fn refreshed(self, b: Self) -> bool {
++        &&& self.era == b.era &&& self.revisions == b.revisions &&& self.swept == b.swept
++        &&& forall|k: EntryKey| #[trigger] self.entries@.contains_key(k) <==> b.entries@.contains_key(k)
++        &&& forall|k: EntryKey| #[trigger] b.entries@.contains_key(k) ==> self.version_of(k) == b.version_of(k)
++        &&& forall|k: EntryKey| #[trigger] self.tombstones@.contains_key(k) <==> b.tombstones@.contains_key(k)
++        &&& forall|k: EntryKey| #[trigger] b.tombstones@.contains_key(k) ==> self.tombstones@[k].era == b.tombstones@[k].era && self.tombstones@[k].revision == b.tombstones@[k].revision
++        &&& forall|k: EntryKey| #[trigger] self.refused@.contains_key(k) <==> b.refused@.contains_key(k)
++        &&& forall|k: EntryKey| #[trigger] b.refused@.contains_key(k) ==> self.refused@[k].era == b.refused@[k].era && self.refused@[k].revision == b.refused@[k].revision
++    }
++    proof fn refreshed_advance(self, b: Self, v: (u64, u32))
++        requires self.refreshed(b) ensures self.advance(b, v)
++    {
++        assert forall|k: EntryKey| #[trigger] b.stale(k, v) implies self.stale(k, v) by {
++            if b.entries@.contains_key(k) {} if b.refused@.contains_key(k) {} if b.tombstones@.contains_key(k) {}
++        }
++    }
++    /// The same but for entries, tombstones and refusals.
++    spec fn same_frame(self, b: Self) -> bool {
++        &&& self.era == b.era &&& self.era_seen_until == b.era_seen_until &&& self.revisions == b.revisions &&& self.swept == b.swept
++    }
++    proof fn swept_swept(self, m: Self, b: Self)
++        requires self.swept_from(m), m.swept_from(b) ensures self.swept_from(b)
++    {
++        assert forall|k: EntryKey| #[trigger] b.entries@.contains_key(k) implies self.entries@.contains_key(k) || b.entries@[k].era < b.era by { if m.entries@.contains_key(k) {} }
++        assert forall|k: EntryKey| #[trigger] b.refused@.contains_key(k) implies self.refused@.contains_key(k) || b.refused@[k].era < b.era by { if m.refused@.contains_key(k) {} }
++        assert forall|r: u32| #[trigger] b.revisions@.contains_key(r) implies self.revisions@[r].part_count == b.revisions@[r].part_count by { assert(m.revisions@.contains_key(r)); }
++    }
++    spec fn stale(self, k: EntryKey, v: (u64, u32)) -> bool {
++        ||| self.tombstones@.contains_key(k) && !newer(v, (self.tombstones@[k].era, self.tombstones@[k].revision))
++        ||| self.refused@.contains_key(k) && !newer(v, (self.refused@[k].era, self.refused@[k].revision))
++        ||| self.entries@.contains_key(k) && !newer(v, (self.entries@[k].era, self.entries@[k].revision))
++    }
++    fn new(era: u64, now: Now, profile: &ReceiverProfile) -> (s: Self)
++        ensures s.era == era, s.maps_ok(), s.revisions_ok(*profile), s.eras_ok(), s.settled(), !s.swept, s.era_seen_until == 0,
++            s.revisions@ == Map::<u32, Bitmap>::empty(), s.entries@ == Map::<EntryKey, Entry>::empty(), s.held_bytes == 0,
++            s.tombstones@ == Map::<EntryKey, Tombstone>::empty(), s.refused@ == Map::<EntryKey, Tombstone>::empty(),
++    {
++        broadcast use keys;
+         Self {
+             era,
+             era_from_future: era > now.unix_ms.saturating_add(profile.future_skew_ms),
+@@ -635,17 +823,29 @@
+ 
+     /// Whether nothing of the current era is held any more: every entry,
+     /// tombstone and part of it has expired.
+-    fn lapsed(&self, now: Now) -> bool {
++    fn lapsed(&self, now: Now) -> (r: bool)
++        requires self.maps_ok() ensures r == self.has_lapsed(now.secs())
++    {
++        broadcast use keys;
+         let secs = now.unix_secs();
++        let (mut entries, mut tombstones) = (self.entries.values(), self.tombstones.values());
++        proof {
++            values_refs(self.entries@, IteratorSpec::remaining(&entries)); values_refs(self.tombstones@, IteratorSpec::remaining(&tombstones));
++        }
+         u64::from(self.era_seen_until) <= secs
+-            && self.entries.values().all(|e| u64::from(e.expiry) <= secs)
+-            && self
+-                .tombstones
+-                .values()
+-                .all(|t| u64::from(t.expiry) <= secs)
++            && entries.all(|e: &Entry| -> (b: bool) ensures b == (e.expiry <= secs) { u64::from(e.expiry) <= secs })
++            && tombstones.all(|t: &Tombstone| -> (b: bool) ensures b == (t.expiry <= secs) { u64::from(t.expiry) <= secs })
+     }
+ 
+-    fn insert_entry(&mut self, key: EntryKey, entry: Entry) -> bool {
++    fn insert_entry(&mut self, key: EntryKey, entry: Entry) -> bool
++        requires old(self).maps_ok(), old(self).held_bytes == total(old(self).entries@), old(self).held_bytes + len(entry) <= usize::MAX,
++        ensures *final(self) == (StreamState { entries: final(self).entries, held_bytes: final(self).held_bytes, ..*old(self) }),
++            final(self).maps_ok(), final(self).entries@ == old(self).entries@.insert(key, entry), final(self).held_bytes == total(final(self).entries@),
++            final(self).held_bytes == old(self).held_bytes + len(entry) - (if old(self).entries@.contains_key(key) { len(old(self).entries@[key]) } else { 0 }),
++    {
++        broadcast use keys;
++        proof { total_insert(self.entries@, key, entry); total_nonneg(self.entries@); total_nonneg(self.entries@.remove(key));
++            if self.entries@.contains_key(key) { total_remove(self.entries@, key); } }
+         self.held_bytes += entry.body.len();
+         match self.entries.insert(key, entry) {
+             Some(old) => {
+@@ -656,7 +856,15 @@
+         }
+     }
+ 
+-    fn remove_entry(&mut self, key: &EntryKey) -> Option<Entry> {
++    fn remove_entry(&mut self, key: &EntryKey) -> (gone: Option<Entry>)
++        requires old(self).maps_ok(), old(self).held_bytes == total(old(self).entries@),
++        ensures *final(self) == (StreamState { entries: final(self).entries, held_bytes: final(self).held_bytes, ..*old(self) }),
++            final(self).maps_ok(), final(self).entries@ == old(self).entries@.remove(*key), final(self).held_bytes == total(final(self).entries@),
++            final(self).held_bytes <= old(self).held_bytes, gone is Some <==> old(self).entries@.contains_key(*key),
++    {
++        broadcast use keys;
++        proof { total_nonneg(self.entries@.remove(*key));
++            if self.entries@.contains_key(*key) { total_remove(self.entries@, *key); } else { assert(self.entries@.remove(*key) =~= self.entries@); } }
+         let old = self.entries.remove(key)?;
+         self.held_bytes -= old.body.len();
+         Some(old)
+@@ -664,14 +872,17 @@
+ 
+     /// Whether a record of `key` at `version` is no news: a tombstone,
+     /// entry or refusal at that version or later is held.
+-    fn is_stale(&self, key: &EntryKey, version: (u64, u32)) -> bool {
+-        let at_or_after = |t: &Tombstone| (t.era, t.revision) >= version;
++    fn is_stale(&self, key: &EntryKey, version: (u64, u32)) -> (r: bool)
++        requires self.maps_ok() ensures r == self.stale(*key, version)
++    {
++        broadcast use keys;
++        let at_or_after = |t: &Tombstone| -> (b: bool) ensures b == !newer(version, (t.era, t.revision)) { (t.era, t.revision) >= version };
+         self.tombstones.get(key).is_some_and(at_or_after)
+             || self.refused.get(key).is_some_and(at_or_after)
+             || self
+                 .entries
+                 .get(key)
+-                .is_some_and(|e| (e.era, e.revision) >= version)
++                .is_some_and(|e: &Entry| -> (b: bool) ensures b == !newer(version, (e.era, e.revision)) { (e.era, e.revision) >= version })
+     }
+ 
+     fn compute_complete(&self) -> bool {
+@@ -682,16 +893,16 @@
+     }
+ }
+ 
+-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+-struct PartialId {
+-    stream: StreamId,
+-    key: EntryKey,
+-    era: u64,
+-    revision: u32,
++#[derive(Clone, Copy, Debug, Eq, Hash)]
++pub struct PartialId {
++    pub stream: StreamId,
++    pub key: EntryKey,
++    pub era: u64,
++    pub revision: u32,
+ }
+ 
+ #[derive(Debug)]
+-struct Partial {
++pub struct Partial {
+     owner: u64,
+     opened_ms: u64,
+     seq: u64,
+@@ -704,6 +915,25 @@
+ 
+ /// The receiver: every announce stream this node hears, and the partial
+ /// multi-part entries in flight from every peer. See the module docs.
++impl Part<'_> {
++    /// What decoding checks and the receiver relies on.
++    pub open spec fn in_range(self) -> bool {
++        &&& self.header.part_number < self.header.part_count
++        &&& self.payload matches PartPayload::Slice { framing, .. } ==> framing.slice_index < framing.slice_count
++    }
++}
++
++impl Partial {
++    spec fn wf(self) -> bool {
++        &&& self.slices@.len() == self.slice_count
++        &&& self.received == count(filled(self.slices@), self.slice_count as nat)
++    }
++    /// Every slice came in a part of a revision of `part_count` parts.
++    spec fn fits(self, part_count: u16) -> bool {
++        forall|i: int| 0 <= i < self.slices@.len() && #[trigger] self.slices@[i] is Some ==> (self.slices@[i]->0).0 < part_count
++    }
++}
++
+ #[derive(Debug)]
+ pub struct CapPartReceiver {
+     profile: ReceiverProfile,
+@@ -725,8 +955,166 @@
+ }
+ 
+ impl CapPartReceiver {
++    /// The invariant, but for a sweep that may be due.
++    spec fn sound(self) -> bool {
++        &&& hash_map_inv(&self.streams) &&& hash_map_inv(&self.partials) &&& hash_map_inv(&self.by_peer)
++        &&& forall|s: StreamId| #[trigger] self.streams@.contains_key(s) ==> self.streams@[s].wf(self.profile)
++        &&& forall|id: PartialId| #[trigger] self.partials@.contains_key(id) ==> self.partial_ok(id)
++        &&& self.profile.fits_usize()
++    }
++    /// A partial belongs to the standing era of a held stream, and to a revision that is tracked.
++    spec fn partial_ok(self, id: PartialId) -> bool {
++        &&& self.partials@[id].wf()
++        &&& self.streams@.contains_key(id.stream)
++        &&& self.streams@[id.stream].era == id.era
++        &&& self.streams@[id.stream].revisions@.contains_key(id.revision)
++        &&& self.partials@[id].fits(self.streams@[id.stream].revisions@[id.revision].part_count)
++    }
++    /// The invariant of the receiver between calls.
++    pub closed spec fn wf(self) -> bool {
++        &&& self.sound()
++        &&& forall|s: StreamId| #[trigger] self.streams@.contains_key(s) ==> self.streams@[s].settled()
++    }
++    /// The same streams; a due sweep may have run, and where none was due nothing known has changed.
++    spec fn calm(self, b: Self) -> bool {
++        &&& self.profile == b.profile
++        &&& forall|s: StreamId| #[trigger] self.streams@.contains_key(s) <==> b.streams@.contains_key(s)
++        &&& forall|s: StreamId| #[trigger] b.streams@.contains_key(s) ==> self.streams@[s].swept_from(b.streams@[s])
++        &&& forall|s: StreamId| #[trigger] b.streams@.contains_key(s) && b.streams@[s].settled()
++                ==> self.streams@[s].settled() && self.streams@[s].same_known(b.streams@[s])
++    }
++    proof fn calm_calm(self, m: Self, b: Self)
++        requires self.calm(m), m.calm(b) ensures self.calm(b)
++    {
++        assert forall|s: StreamId| #[trigger] b.streams@.contains_key(s) implies self.streams@[s].swept_from(b.streams@[s])
++            && (b.streams@[s].settled() ==> self.streams@[s].settled() && self.streams@[s].same_known(b.streams@[s])) by { assert(m.streams@.contains_key(s)); self.streams@[s].swept_swept(m.streams@[s], b.streams@[s]); }
++    }
++    /// Only stream `s` may have changed.
++    spec fn only(self, b: Self, s: StreamId) -> bool {
++        &&& self.profile == b.profile
++        &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) <==> b.streams@.contains_key(x)
++        &&& forall|x: StreamId| #[trigger] b.streams@.contains_key(x) && x != s ==> self.streams@[x] == b.streams@[x]
++    }
++    /// What `receive` does with a part of version `v` for stream `s`.
++    pub closed spec fn received(self, b: Self, s: StreamId, v: (u64, u32), secs: u64, accepted: bool) -> bool {
++        // Another stream may be evicted to make room; if it is still held, nothing known of it has changed.
++        &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) && x != s ==> b.streams@.contains_key(x) && self.streams@[x].same_known(b.streams@[x])
++        &&& b.streams@.contains_key(s) ==> self.streams@.contains_key(s) && self.streams@[s].after_part(b.streams@[s], v, secs, accepted)
++        &&& !b.streams@.contains_key(s) && self.streams@.contains_key(s) ==> self.streams@[s].era == v.0
++                && forall|k: EntryKey| #[trigger] self.streams@[s].entries@.contains_key(k) ==> self.streams@[s].version_of(k) == v
++    }
++    /// Since the part's era stood in `m`: other streams are the same, `s` has advanced.
++    spec fn grown(self, m: Self, s: StreamId, v: (u64, u32)) -> bool {
++        &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) <==> m.streams@.contains_key(x)
++        &&& forall|x: StreamId| #[trigger] m.streams@.contains_key(x) && x != s ==> self.streams@[x].settled() && self.streams@[x].same_known(m.streams@[x])
++        &&& self.streams@[s].era == m.streams@[s].era &&& self.streams@[s].advance(m.streams@[s], v)
++    }
++    proof fn grown_moved(self, n: Self, m: Self, s: StreamId, v: (u64, u32))
++        requires self.moved(n, s, v), n.grown(m, s, v), m.streams@.contains_key(s) ensures self.grown(m, s, v)
++    {
++        assert(n.streams@.contains_key(s));
++        assert forall|x: StreamId| #[trigger] m.streams@.contains_key(x) && x != s implies self.streams@[x].settled() && self.streams@[x].same_known(m.streams@[x]) by { assert(n.streams@.contains_key(x)); }
++        self.streams@[s].advance_advance(n.streams@[s], m.streams@[s], v);
++    }
++    proof fn reranked_moved(self, b: Self, s: StreamId, v: (u64, u32))
++        requires self.reranked(b), self.profile == b.profile ensures self.moved(b, s, v)
++    {
++        if b.streams@.contains_key(s) {
++            let (x, y) = (self.streams@[s], b.streams@[s]);
++            assert forall|k: EntryKey| #[trigger] y.stale(k, v) implies x.stale(k, v) by {}
++        }
++    }
++    proof fn received_grown(self, m: Self, b: Self, s: StreamId, v: (u64, u32), secs: u64)
++        requires m.received(b, s, v, secs, true), self.grown(m, s, v), m.streams@.contains_key(s), m.streams@[s].era == v.0
++        ensures self.received(b, s, v, secs, true)
++    {
++        assert(self.streams@.contains_key(s));
++        assert forall|x: StreamId| #[trigger] self.streams@.contains_key(x) && x != s implies b.streams@.contains_key(x) && self.streams@[x].same_known(b.streams@[x]) by { assert(m.streams@.contains_key(x)); }
++        if b.streams@.contains_key(s) {
++            if v.0 >= b.streams@[s].era { self.streams@[s].advance_advance(m.streams@[s], b.streams@[s], v); }
++        }
++        assert forall|k: EntryKey| #[trigger] self.streams@[s].entries@.contains_key(k) && m.streams@[s].entries@.contains_key(k) implies
++            self.streams@[s].version_of(k) == v || self.streams@[s].version_of(k) == m.streams@[s].version_of(k) by {}
++    }
++    /// The partials that expired first changed nothing that is known.
++    proof fn received_calm(self, m: Self, b: Self, s: StreamId, v: (u64, u32), secs: u64, accepted: bool)
++        requires self.received(m, s, v, secs, accepted), m.calm(b), b.wf() ensures self.received(b, s, v, secs, accepted)
++    {
++        assert forall|x: StreamId| #[trigger] self.streams@.contains_key(x) && x != s implies b.streams@.contains_key(x) && self.streams@[x].same_known(b.streams@[x]) by { assert(m.streams@.contains_key(x)); }
++        if b.streams@.contains_key(s) {
++            assert(m.streams@.contains_key(s));
++            let (x, y) = (m.streams@[s], b.streams@[s]);
++            assert(x.same_known(y));
++            assert(x.has_lapsed(secs) == y.has_lapsed(secs));
++            assert forall|k: EntryKey| #[trigger] y.stale(k, v) == x.stale(k, v) by {}
++        }
++    }
++    /// What every call but `receive` does: streams and entries may leave, and nothing else about them changes.
++    pub closed spec fn thinner(self, b: Self) -> bool {
++        &&& self.profile == b.profile
++        &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) ==> b.streams@.contains_key(x) && self.streams@[x].thinned(b.streams@[x])
++    }
++    proof fn thinner_thinner(self, m: Self, b: Self)
++        requires self.thinner(m), m.thinner(b) ensures self.thinner(b)
++    {
++        assert forall|x: StreamId| #[trigger] self.streams@.contains_key(x) implies b.streams@.contains_key(x) && self.streams@[x].thinned(b.streams@[x]) by {
++            assert(m.streams@.contains_key(x));
++            assert forall|k: EntryKey| #[trigger] self.streams@[x].entries@.contains_key(k) implies b.streams@[x].entries@.contains_key(k)
++                && self.streams@[x].version_of(k) == b.streams@[x].version_of(k) by { assert(m.streams@[x].entries@.contains_key(k)); }
++        }
++    }
++    /// Only ranks have changed.
++    spec fn reranked(self, b: Self) -> bool {
++        &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) <==> b.streams@.contains_key(x)
++        &&& forall|x: StreamId| #[trigger] b.streams@.contains_key(x) ==> self.streams@[x] == (StreamState { rank: self.streams@[x].rank, ..b.streams@[x] })
++    }
++    spec fn took(self, b: Self, s: StreamId, v: (u64, u32)) -> bool {
++        &&& self.only(b, s)
++        &&& b.streams@.contains_key(s) ==> self.streams@[s].same_frame(b.streams@[s]) && self.streams@[s].advance(b.streams@[s], v)
++    }
++    proof fn took_took(self, m: Self, b: Self, s: StreamId, v: (u64, u32))
++        requires self.took(m, s, v), m.took(b, s, v) ensures self.took(b, s, v)
++    {
++        assert forall|x: StreamId| #[trigger] b.streams@.contains_key(x) && x != s implies self.streams@[x] == b.streams@[x] by { assert(m.streams@.contains_key(x)); }
++        if b.streams@.contains_key(s) { assert(m.streams@.contains_key(s)); self.streams@[s].advance_advance(m.streams@[s], b.streams@[s], v); }
++    }
++    /// Taking in version `v` for stream `s`: other streams are at most settled, `s` advances.
++    spec fn moved(self, b: Self, s: StreamId, v: (u64, u32)) -> bool {
++        &&& self.profile == b.profile
++        &&& forall|x: StreamId| #[trigger] self.streams@.contains_key(x) <==> b.streams@.contains_key(x)
++        &&& forall|x: StreamId| #[trigger] b.streams@.contains_key(x) && x != s && b.streams@[x].settled()
++                ==> self.streams@[x].settled() && self.streams@[x].same_known(b.streams@[x])
++        &&& b.streams@.contains_key(s) ==> self.streams@[s].era == b.streams@[s].era
++            && self.streams@[s].same_revisions(b.streams@[s]) && self.streams@[s].advance(b.streams@[s], v)
++    }
++    proof fn moved_moved(self, m: Self, b: Self, s: StreamId, v: (u64, u32))
++        requires self.moved(m, s, v), m.moved(b, s, v) ensures self.moved(b, s, v)
++    {
++        assert forall|x: StreamId| #[trigger] b.streams@.contains_key(x) && x != s && b.streams@[x].settled()
++            implies self.streams@[x].settled() && self.streams@[x].same_known(b.streams@[x]) by { assert(m.streams@.contains_key(x)); }
++        if b.streams@.contains_key(s) {
++            assert(m.streams@.contains_key(s));
++            self.streams@[s].advance_advance(m.streams@[s], b.streams@[s], v);
++            assert forall|r: u32| #[trigger] b.streams@[s].revisions@.contains_key(r) implies self.streams@[s].revisions@[r].part_count == b.streams@[s].revisions@[r].part_count by { assert(m.streams@[s].revisions@.contains_key(r)); }
++        }
++    }
++    proof fn took_moved(self, b: Self, s: StreamId, v: (u64, u32))
++        requires self.took(b, s, v) ensures self.moved(b, s, v)
++    {}
++    proof fn calm_moved(self, b: Self, s: StreamId, v: (u64, u32))
++        requires self.calm(b), b.streams@.contains_key(s) ==> b.streams@[s].era == v.0 ensures self.moved(b, s, v)
++    { if b.streams@.contains_key(s) { self.streams@[s].swept_advance(b.streams@[s], v); } }
++    /// No partial is new or changed.
++    spec fn partials_from(self, b: Self) -> bool {
++        forall|id: PartialId| #[trigger] self.partials@.contains_key(id) ==> b.partials@.contains_key(id) && self.partials@[id] == b.partials@[id]
++    }
++    pub closed spec fn state(self) -> Map<StreamId, StreamState> { self.streams@ }
++    /// Nothing about the held entries changed but by `version`, which is newer than what it replaced.
+     /// A receiver under `profile`, keeping every kind.
+-    pub fn new(profile: ReceiverProfile) -> Self {
++    pub fn new(profile: ReceiverProfile) -> (rx: Self)
++        requires profile.fits_usize() ensures rx.wf(), rx.state() == Map::<StreamId, StreamState>::empty()
++    {
++        broadcast use keys;
+         Self {
+             profile,
+             interest: KindInterest::ALL,
+@@ -744,7 +1132,9 @@
+     }
+ 
+     /// Keep only the kinds in `interest`.
+-    pub fn with_interest(mut self, interest: KindInterest) -> Self {
++    pub fn with_interest(mut self, interest: KindInterest) -> (rx: Self)
++        requires self.wf() ensures rx.wf(), rx.thinner(self)
++    {
+         self.interest = interest;
+         self
+     }
+@@ -760,19 +1150,21 @@
+     }
+ 
+     /// Drain the queued events, oldest first.
+-    pub fn take_events(&mut self) -> Vec<ReceiverEvent> {
++    pub fn take_events(&mut self) -> Vec<ReceiverEvent>
++        requires old(self).wf() ensures final(self).wf(), final(self).thinner(*old(self))
++    {
+         core::mem::take(&mut self.events)
+     }
+ 
+     /// The streams held.
+     pub fn streams(&self) -> impl Iterator<Item = StreamId> + '_ {
+-        self.streams.keys().copied()
++        self.streams.keys().map(|x| *x)
+     }
+ 
+     /// The held streams that are not complete (§5), in order: the only
+     /// ones [`Self::missing`] can name anything of.
+     pub fn incomplete_streams(&self) -> impl Iterator<Item = StreamId> + '_ {
+-        self.incomplete.iter().copied()
++        self.incomplete.iter().map(|x| *x)
+     }
+ 
+     /// The stream's current era and the highest revision of it named.
+@@ -827,15 +1219,25 @@
+     pub fn partial_bytes(&self) -> usize {
+         self.partials
+             .values()
+-            .flat_map(|p| p.slices.iter().flatten())
++            .flat_map(|p| p.slices.iter().filter_map(|s| s.as_ref()))
+             .map(|(_, data)| data.len())
+             .sum()
+     }
+ 
+     /// Take in one **verified** part, delivered by session peer `peer`,
+     /// from the origin whose node id is `origin`.
+-    pub fn receive(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
++    ///
++    /// THEOREM. While anything known of a stream has not expired, a part of an older era changes
++    /// none of it. Otherwise an entry held afterwards was held before at the same version, or has
++    /// the version of the part, and that is newer than what was known of the entry. This does not
++    /// panic, and it keeps the invariant.
++    pub fn receive(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> (verdict: PartVerdict)
++        requires old(self).wf(), part.in_range()
++        ensures final(self).wf(), final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
++            (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
++    {
+         self.expire_partials(now);
++        let ghost calm = *self;
+         let verdict = self.receive_inner(peer, origin, part, now);
+         let counter = match verdict {
+             PartVerdict::Accepted => &mut self.counters.parts_accepted,
+@@ -845,11 +1247,22 @@
+             PartVerdict::Inconsistent => &mut self.counters.parts_inconsistent,
+             PartVerdict::OverBudget => &mut self.counters.parts_over_budget,
+         };
+-        *counter += 1;
++        bump(counter);
++        proof { self.received_calm(calm, *old(self), StreamId { origin, scope: part.header.scope }, (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted); }
+         verdict
+     }
+ 
+-    fn receive_inner(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> PartVerdict {
++    #[verifier::exec_allows_no_decreases_clause]
++
++    #[verifier::spinoff_prover]
++    #[verifier::rlimit(40)]
++    fn receive_inner(&mut self, peer: u64, origin: u64, part: &Part<'_>, now: Now) -> (verdict: PartVerdict)
++        requires old(self).wf(), part.in_range()
++        ensures final(self).wf(), final(self).received(*old(self), StreamId { origin, scope: part.header.scope },
++            (part.header.era, part.header.revision), now.secs(), verdict == PartVerdict::Accepted),
++    {
++        broadcast use keys;
++        let ghost (version, secs) = ((part.header.era, part.header.revision), now.secs());
+         let header = part.header;
+         let stream = StreamId {
+             origin,
+@@ -867,16 +1280,19 @@
+         let expiry = self.profile.clamp_expiry(header.expiry, now);
+ 
+         // Eras (§4, rule 5).
+-        match self.streams.get(&stream).map(|s| (s.era, s.lapsed(now))) {
++        match self.streams.get(&stream).map(|s: &StreamState| -> (r: (u64, bool)) requires s.maps_ok() ensures r == (s.era, s.has_lapsed(now.secs())) { (s.era, s.lapsed(now)) }) {
+             None => {
+-                while self.streams.len() >= self.profile.max_streams.max(1) {
++                while self.streams.len() >= self.profile.max_streams.max(1)
++                    invariant self.wf(), !self.streams@.contains_key(stream), self.profile == old(self).profile,
++                        forall|x: StreamId| #[trigger] self.streams@.contains_key(x) ==> old(self).streams@.contains_key(x) && self.streams@[x] == old(self).streams@[x],
++                {
+                     let Some(&(_, victim)) = self.order.first() else {
+                         break;
+                     };
+                     self.evict_stream(victim);
+                 }
+                 let mut state = StreamState::new(header.era, now, &self.profile);
+-                self.touches += 1;
++                bump(&mut self.touches);
+                 state.rank = (false, self.touches);
+                 self.order.insert((state.rank, stream));
+                 self.streams.insert(stream, state);
+@@ -892,6 +1308,10 @@
+             Some(_) => {}
+         }
+ 
++        // From here on the stream is held, in the part's era.
++        let ghost begun = *self;
++        assert(begun.wf() && begun.streams@.contains_key(stream) && begun.streams@[stream].era == header.era);
++        assert(begun.received(*old(self), stream, version, secs, true));
+         // The revision's bitmap, and whether this part is news.
+         let fresh = {
+             let Some(state) = self.streams.get_mut(&stream) else {
+@@ -930,47 +1350,83 @@
+                 }
+             }
+         }
++        assert(self.streams@ =~= begun.streams@);
+         let Some(state) = self.streams.get_mut(&stream) else {
+             return PartVerdict::Inconsistent;
+         };
+         state.era_seen_until = state.era_seen_until.max(expiry);
+         state.highest_revision = state.highest_revision.max(header.revision);
+-        let tracked = &mut state.tracked_parts;
+-        let bitmap = state.revisions.entry(header.revision).or_insert_with(|| {
+-            *tracked += usize::from(header.part_count);
+-            Bitmap::new(header.part_count)
+-        });
++        if !state.revisions.contains_key(&header.revision) {
++            state.tracked_parts += usize::from(header.part_count);
++            state.revisions.insert(header.revision, Bitmap::new(header.part_count));
++        }
++        let Some(bitmap) = state.revisions.get_mut(&header.revision) else {
++            return PartVerdict::Inconsistent;
++        };
+         if !part.is_refresh() {
+             bitmap.arrive(header.part_number, now.mono_ms);
+         }
+ 
++        let ghost (noted, profile) = (*state, self.profile);
++        assert(noted.wf(profile));
++        assert(noted.advance(begun.streams@[stream], version));
+         match &part.payload {
+             PartPayload::Refresh => {
+                 if !state.era_from_future {
+-                    for entry in state.entries.values_mut() {
+-                        if entry.era == header.era && entry.revision <= header.revision {
+-                            entry.expiry = entry.expiry.max(expiry);
++                    let keys: Vec<EntryKey> = state.entries.keys().map(|x| *x).collect();
++                    for key in keys
++                        invariant state.wf(profile), state.refreshed(noted)
++                    {
++                        broadcast use crate::models::keys;
++                        let ghost before = state.entries@;
++                        if let Some(entry) = state.entries.get_mut(&key) {
++                            if entry.era == header.era && entry.revision <= header.revision {
++                                entry.expiry = entry.expiry.max(expiry);
++                            }
++                            proof { total_insert(before, key, *entry); }
++                        }
++                    }
++                    let keys: Vec<EntryKey> = state.tombstones.keys().map(|x| *x).collect();
++                    for key in keys
++                        invariant state.wf(profile), state.refreshed(noted)
++                    {
++                        broadcast use crate::models::keys;
++                        if let Some(tombstone) = state.tombstones.get_mut(&key) {
++                            if tombstone.era == header.era && tombstone.revision <= header.revision {
++                                tombstone.expiry = tombstone.expiry.max(expiry);
++                            }
+                         }
+                     }
+-                    // A refusal is extended like the entry it stands for:
+-                    // the origin still asserts it.
+-                    for tombstone in state
+-                        .tombstones
+-                        .values_mut()
+-                        .chain(state.refused.values_mut())
++                    let keys: Vec<EntryKey> = state.refused.keys().map(|x| *x).collect();
++                    for key in keys
++                        invariant state.wf(profile), state.refreshed(noted)
+                     {
+-                        if tombstone.era == header.era && tombstone.revision <= header.revision {
+-                            tombstone.expiry = tombstone.expiry.max(expiry);
++                        broadcast use crate::models::keys;
++                        if let Some(tombstone) = state.refused.get_mut(&key) {
++                            if tombstone.era == header.era && tombstone.revision <= header.revision {
++                                tombstone.expiry = tombstone.expiry.max(expiry);
++                            }
+                         }
+                     }
+                 }
++                proof { state.refreshed_advance(noted, version); state.advance_advance(noted, begun.streams@[stream], version); }
+             }
+             PartPayload::Records(records) => {
+-                for record in records {
++                let ghost start = *self;
++                assert(start.grown(begun, stream, version));
++                for record in records
++                    invariant self.sound(), self.moved(start, stream, version), version == (header.era, header.revision),
++                        start.streams@.contains_key(stream), start.streams@[stream].era == header.era,
++                {
++                    let ghost before = *self;
+                     self.apply_record(stream, record, header.era, header.revision, expiry);
++                    proof { self.took_moved(before, stream, version); self.moved_moved(before, start, stream, version); }
+                 }
++                proof { self.grown_moved(start, begun, stream, version); }
+             }
+             PartPayload::Slice { framing, data } => {
++                let ghost start = *self;
++                assert(start.grown(begun, stream, version));
+                 self.apply_slice(
+                     peer,
+                     stream,
+@@ -980,21 +1436,35 @@
+                     (header.era, header.revision, expiry),
+                     now,
+                 );
++                proof { self.grown_moved(start, begun, stream, version); }
+             }
+         }
++        let ghost applied = *self;
++        assert(applied.sound());
++        assert(applied.grown(begun, stream, version));
+         self.update_completeness(stream);
++        let ghost settled = *self;
++        proof { self.calm_moved(applied, stream, version); self.grown_moved(applied, begun, stream, version); }
+         self.touch(stream, true);
++        proof {
++            self.reranked_moved(settled, stream, version); self.grown_moved(settled, begun, stream, version);
++            self.received_grown(begun, *old(self), stream, version, secs);
++        }
+         PartVerdict::Accepted
+     }
+ 
+     /// Re-rank `stream` in the eviction order: whether it holds an entry
+     /// now, and (with `bump`) that it took a part just now.
+-    fn touch(&mut self, stream: StreamId, bump: bool) {
++    fn touch(&mut self, stream: StreamId, bump_it: bool)
++        requires old(self).sound()
++        ensures final(self).sound(), final(self).profile == old(self).profile, final(self).partials == old(self).partials, final(self).reranked(*old(self)),
++    {
++        broadcast use keys;
+         let Some(state) = self.streams.get_mut(&stream) else {
+             return;
+         };
+-        let seq = if bump {
+-            self.touches += 1;
++        let seq = if bump_it {
++            bump(&mut self.touches);
+             self.touches
+         } else {
+             state.rank.1
+@@ -1011,25 +1481,49 @@
+     /// ([`ReceiverProfile::max_streams`]): its partials go without a
+     /// trace, its entries leave ([`RemovalReason::Evicted`]), and a
+     /// complete stream reports that it no longer is.
+-    fn evict_stream(&mut self, stream: StreamId) {
+-        let ids: Vec<PartialId> = self
++    fn evict_stream(&mut self, stream: StreamId)
++        requires old(self).wf()
++        ensures final(self).wf(), final(self).profile == old(self).profile, final(self).streams@ == old(self).streams@.remove(stream),
++    {
++        broadcast use keys;
++        let of_stream = self
+             .partials
+             .keys()
+-            .filter(|id| id.stream == stream)
+-            .copied()
+-            .collect();
+-        for id in ids {
++            .filter(|id: &&PartialId| -> (b: bool) ensures b == (id.stream == stream) { id.stream == stream });
++        let ghost found = IteratorSpec::remaining(&of_stream);
++
++        let ids: Vec<PartialId> = of_stream.map(|x: &PartialId| -> (id: PartialId) ensures id == *x { *x }).collect();
++        assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) && id.stream == stream implies ids@.contains(id) by {
++            let keys = IteratorSpec::remaining(&filter_iter(of_stream));
++            refs_index(keys);
++            assert(keys.unref().to_set().contains(id));
++            let i = choose|i: int| 0 <= i < keys.len() && *#[trigger] keys[i] == id;
++            kept_is_there(keys, filter_keep(of_stream), IteratorSpec::remaining(&of_stream), i);
++            let k = choose|k: int| 0 <= k < IteratorSpec::remaining(&of_stream).len() && IteratorSpec::remaining(&of_stream)[k] == keys[i];
++            assert(ids@[k] == id);
++        }
++        for id in it: ids
++            invariant self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == ids@,
++                forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] ids@[i]),
++        {
+             self.remove_partial(id);
+         }
++        assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) implies id.stream != stream by {
++            if id.stream == stream { assert(old(self).partials@.contains_key(id)); assert(ids@.contains(id)); }
++        }
++        assert(!self.streams@.contains_key(stream) ==> self.streams@.remove(stream) =~= self.streams@);
+         let Some(state) = self.streams.remove(&stream) else {
+             return;
+         };
+         self.order.remove(&(state.rank, stream));
+         self.incomplete.remove(&stream);
+-        self.counters.streams_evicted += 1;
++        bump(&mut self.counters.streams_evicted);
+         let mut gone: Vec<(EntryKey, Entry)> = state.entries.into_iter().collect();
+-        gone.sort_by_key(|(key, _)| *key);
+-        for (key, entry) in gone {
++        gone.sort_by_key(|x: &(EntryKey, Entry)| -> (key: EntryKey) ensures key == x.0 { x.0 });
++        let ghost left = *self;
++        for (key, entry) in gone
++            invariant *self == (CapPartReceiver { events: self.events, ..left })
++        {
+             self.events.push(ReceiverEvent::EntryRemoved {
+                 stream,
+                 key,
+@@ -1052,16 +1546,34 @@
+     /// until the new era's revision 0 is complete (decision 3) — unless
+     /// the new era is LOWER, which is accepted only once everything held
+     /// has expired, so whatever is still stored goes now.
+-    fn start_era(&mut self, stream: StreamId, era: u64, now: Now) {
+-        let fenced: Vec<PartialId> = self
++    fn start_era(&mut self, stream: StreamId, era: u64, now: Now)
++        requires old(self).wf(), old(self).streams@.contains_key(stream), old(self).streams@[stream].era != era
++        ensures final(self).wf(), final(self).only(*old(self), stream), final(self).streams@[stream].started_from(old(self).streams@[stream], era),
++    {
++        broadcast use keys;
++        let of_stream = self
+             .partials
+             .keys()
+-            .filter(|id| id.stream == stream && id.era != era)
+-            .copied()
+-            .collect();
+-        for id in fenced {
++            .filter(|id: &&PartialId| -> (b: bool) ensures b == (id.stream == stream && id.era != era) { id.stream == stream && id.era != era });
++        let fenced: Vec<PartialId> = of_stream.map(|x: &PartialId| -> (id: PartialId) ensures id == *x { *x }).collect();
++        assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) && id.stream == stream implies fenced@.contains(id) by {
++            let keys = IteratorSpec::remaining(&filter_iter(of_stream));
++            refs_index(keys);
++            assert(keys.unref().to_set().contains(id));
++            let i = choose|i: int| 0 <= i < keys.len() && *#[trigger] keys[i] == id;
++            kept_is_there(keys, filter_keep(of_stream), IteratorSpec::remaining(&of_stream), i);
++            let k = choose|k: int| 0 <= k < IteratorSpec::remaining(&of_stream).len() && IteratorSpec::remaining(&of_stream)[k] == keys[i];
++            assert(fenced@[k] == id);
++        }
++        for id in it: fenced
++            invariant self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == fenced@,
++                forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] fenced@[i]),
++        {
+             self.drop_partial(id, false);
+-            self.counters.partials_fenced += 1;
++            bump(&mut self.counters.partials_fenced);
++        }
++        assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) implies id.stream != stream by {
++            if id.stream == stream { assert(old(self).partials@.contains_key(id)); assert(fenced@.contains(id)); }
+         }
+         let Some(state) = self.streams.get_mut(&stream) else {
+             return;
+@@ -1086,8 +1598,8 @@
+             state.held_bytes = 0;
+             state.refused.clear();
+             state.refused_overflow = None;
+-            let mut gone: Vec<(EntryKey, Entry)> = state.entries.drain().collect();
+-            gone.sort_by_key(|(key, _)| *key);
++            let mut gone: Vec<(EntryKey, Entry)> = core::mem::take(&mut state.entries).into_iter().collect();
++            gone.sort_by_key(|x: &(EntryKey, Entry)| -> (key: EntryKey) ensures key == x.0 { x.0 });
+             for (key, entry) in gone {
+                 self.events.push(ReceiverEvent::EntryRemoved {
+                     stream,
+@@ -1115,11 +1627,15 @@
+         era: u64,
+         revision: u32,
+         expiry: u32,
+-    ) {
++    )
++        requires old(self).sound(), old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era
++        ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials_from(*old(self)),
++    {
++        broadcast use keys;
+         let key = record.entry_key(stream.scope);
+         self.supersede_partials(stream, key, (era, revision));
+         if !self.interest.contains(record.kind) {
+-            self.counters.records_skipped_interest += 1;
++            bump(&mut self.counters.records_skipped_interest);
+             return;
+         }
+         let Some(state) = self.streams.get_mut(&stream) else {
+@@ -1127,7 +1643,7 @@
+         };
+         let version = (era, revision);
+         if state.is_stale(&key, version) {
+-            self.counters.records_stale += 1;
++            bump(&mut self.counters.records_stale);
+             return;
+         }
+         // A newer record of a key this receiver refused supersedes the
+@@ -1142,9 +1658,10 @@
+             // A tombstone for an entry never held, past the cap: there is
+             // nothing to remove, and it is not remembered.
+             None if at_cap => {
+-                self.counters.records_over_stream_budget += 1;
++                bump(&mut self.counters.records_over_stream_budget);
+             }
+             None => {
++                let ghost t0 = *state;
+                 state.tombstones.insert(
+                     key,
+                     Tombstone {
+@@ -1161,20 +1678,26 @@
+                         reason: RemovalReason::Tombstone,
+                     });
+                 }
++                assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
++                assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
+             }
+             Some(body) => {
+                 state.tombstones.remove(&key);
++                proof { total_nonneg(state.entries@.remove(key)); if state.entries@.contains_key(key) { total_remove(state.entries@, key); } }
+                 // The stream's local caps (slice 7): a new entry past the
+                 // entry cap, or any upsert past the byte cap, is skipped
+                 // silently — and the version it supersedes leaves, since
+                 // the origin no longer asserts it.
+-                let held = state.entries.get(&key).map(|e| e.body.len());
++                let held = state.entries.get(&key).map(|e: &Entry| -> (n: usize) ensures n == len(*e) { e.body.len() });
+                 let over_count = at_cap;
+                 let over_bytes = (state.held_bytes - held.unwrap_or(0)).saturating_add(body.len())
+                     > self.profile.max_stream_bytes;
+                 if over_count || over_bytes {
+-                    self.counters.records_over_stream_budget += 1;
++                    bump(&mut self.counters.records_over_stream_budget);
++                    let ghost mid = *self;
++                    assert(mid.took(*old(self), stream, version));
+                     self.refuse_record(stream, key, (era, revision, expiry));
++                    proof { self.took_took(mid, *old(self), stream, version); }
+                     return;
+                 }
+                 let entry = Entry {
+@@ -1186,6 +1709,8 @@
+                     expiry,
+                 };
+                 let replaced = state.insert_entry(key, entry.clone());
++                assert(state.maps_ok()); assert(state.held_bytes == total(state.entries@)); assert(state.held_bytes <= self.profile.max_stream_bytes);
++                assert(state.entries@.len() + state.tombstones@.len() <= self.profile.max_entries_per_stream);
+                 self.events.push(ReceiverEvent::EntryUpserted {
+                     stream,
+                     key,
+@@ -1199,6 +1724,7 @@
+     /// Buffer one slice of a multi-part entry, folding the entry when it
+     /// is whole (rules 7, 9).
+     #[allow(clippy::too_many_arguments)]
++    #[verifier::exec_allows_no_decreases_clause]
+     fn apply_slice(
+         &mut self,
+         peer: u64,
+@@ -1208,7 +1734,15 @@
+         part_number: u16,
+         (era, revision, expiry): (u64, u32, u32),
+         now: Now,
+-    ) {
++    )
++        requires old(self).sound(), old(self).streams@.contains_key(stream), old(self).streams@[stream].era == era,
++            old(self).streams@[stream].revisions@.contains_key(revision), part_number < old(self).streams@[stream].revisions@[revision].part_count,
++            framing.slice_index < framing.slice_count,
++            old(self).partials@.contains_key(PartialId { stream, key: framing.entry_key, era, revision })
++                ==> old(self).partials@[PartialId { stream, key: framing.entry_key, era, revision }].slice_count == framing.slice_count,
++        ensures final(self).sound(), final(self).moved(*old(self), stream, (era, revision)),
++    {
++        broadcast use keys;
+         let key = framing.entry_key;
+         let version = (era, revision);
+         // Rule 7: an entry over the local maximum is never buffered. It
+@@ -1216,15 +1750,15 @@
+         // and one inside the interest keeps the stream incomplete while
+         // it stands (one outside it is skipped for that, as always).
+         if framing.entry_len as usize > self.profile.max_entry_bytes {
+-            self.counters.slices_skipped_oversize += 1;
++            bump(&mut self.counters.slices_skipped_oversize);
+             let wanted = framing.slice_index == 0
+                 && data
+                     .first()
+-                    .is_some_and(|kind| self.interest.contains(EntryKind(*kind)));
++                    .is_some_and(|kind: &u8| self.interest.contains(EntryKind(*kind)));
+             let fresh = self
+                 .streams
+                 .get(&stream)
+-                .is_some_and(|state| !state.is_stale(&key, version));
++                .is_some_and(|state: &StreamState| -> (r: bool) requires state.maps_ok() ensures r == !state.stale(key, version) { !state.is_stale(&key, version) });
+             if wanted && fresh {
+                 self.refuse_record(stream, key, (era, revision, expiry));
+             }
+@@ -1235,11 +1769,11 @@
+                 return;
+             };
+             if state.skipped.contains(&(key, revision)) {
+-                self.counters.records_skipped_interest += 1;
++                bump(&mut self.counters.records_skipped_interest);
+                 return;
+             }
+             if state.is_stale(&key, version) {
+-                self.counters.records_stale += 1;
++                bump(&mut self.counters.records_stale);
+                 return;
+             }
+         }
+@@ -1264,21 +1798,26 @@
+                     if let Some(state) = self.streams.get_mut(&stream) {
+                         state.skipped.insert((key, revision));
+                     }
+-                    self.counters.records_skipped_interest += 1;
++                    bump(&mut self.counters.records_skipped_interest);
+                     return;
+                 }
+             }
+         }
+         if !self.partials.contains_key(&id) {
+             // Rule 7: the peer's oldest partial makes room.
+-            while self.partial_count(peer) >= self.profile.max_partials_per_peer {
++            while self.partial_count(peer) >= self.profile.max_partials_per_peer
++                invariant self.sound(), self.moved(*old(self), stream, version), !self.partials@.contains_key(id),
++                    old(self).streams@.contains_key(stream), old(self).streams@[stream].era == era, version == (era, revision),
++            {
++                let ghost before = *self;
+                 let Some(oldest) = self.by_peer.get(&peer).and_then(|q| q.front().copied()) else {
+                     break;
+                 };
+                 self.drop_partial(oldest, true);
+-                self.counters.partials_evicted += 1;
++                proof { self.calm_moved(before, stream, version); self.moved_moved(before, *old(self), stream, version); }
++                bump(&mut self.counters.partials_evicted);
+             }
+-            self.next_seq += 1;
++            bump(&mut self.next_seq);
+             self.partials.insert(
+                 id,
+                 Partial {
+@@ -1292,14 +1831,18 @@
+                     min_expiry: expiry,
+                 },
+             );
++            proof { count_none(filled(self.partials@[id].slices@), framing.slice_count as nat); }
+             self.by_peer.entry(peer).or_default().push_back(id);
+         }
++        assert(self.sound());
+         let Some(partial) = self.partials.get_mut(&id) else {
+             return;
+         };
+         let index = usize::from(framing.slice_index);
+         if partial.slices[index].is_none() {
++            let ghost before = partial.slices@;
+             partial.slices[index] = Some((part_number, Bytes::copy_from_slice(data)));
++            proof { count_add(filled(before), filled(partial.slices@), partial.slice_count as nat, index as int); }
+             partial.received += 1;
+             partial.min_expiry = partial.min_expiry.min(expiry);
+         }
+@@ -1312,14 +1855,19 @@
+         };
+         let min_expiry = partial.min_expiry;
+         let mut bytes = Vec::with_capacity(partial.entry_len as usize);
+-        for (_, slice) in partial.slices.iter().flatten() {
++        let ghost whole = *self;
++        for (_, slice) in partial.slices.iter().filter_map(|s: &Option<(u16, Bytes)>| s.as_ref())
++            invariant *self == whole
++        {
+             bytes.extend_from_slice(slice);
+         }
+         match EntryRecord::decode_exact(&bytes) {
+             Ok(record) if record.entry_key(stream.scope) == key => {
++                assert(whole.moved(*old(self), stream, version));
+                 self.apply_record(stream, &record, era, revision, min_expiry);
++                proof { self.took_moved(whole, stream, version); self.moved_moved(whole, *old(self), stream, version); }
+             }
+-            _ => self.counters.entries_key_mismatch += 1,
++            _ => bump(&mut self.counters.entries_key_mismatch),
+         }
+     }
+ 
+@@ -1333,7 +1881,11 @@
+         stream: StreamId,
+         key: EntryKey,
+         (era, revision, expiry): (u64, u32, u32),
+-    ) {
++    )
++        requires old(self).sound(), old(self).streams@.contains_key(stream) ==> old(self).streams@[stream].era == era && !old(self).streams@[stream].stale(key, (era, revision))
++        ensures final(self).sound(), final(self).took(*old(self), stream, (era, revision)), final(self).partials == old(self).partials,
++    {
++        broadcast use keys;
+         let Some(state) = self.streams.get_mut(&stream) else {
+             return;
+         };
+@@ -1362,20 +1914,32 @@
+     }
+ 
+     /// Drop every partial of `key` on `stream` older than `version`.
+-    fn supersede_partials(&mut self, stream: StreamId, key: EntryKey, version: (u64, u32)) {
++    fn supersede_partials(&mut self, stream: StreamId, key: EntryKey, version: (u64, u32))
++        requires old(self).sound() ensures final(self).streams == old(self).streams, final(self).profile == old(self).profile, final(self).sound(), final(self).partials_from(*old(self))
++    {
++        broadcast use keys;
+         let older: Vec<PartialId> = self
+             .partials
+             .keys()
+             .filter(|id| id.stream == stream && id.key == key && (id.era, id.revision) < version)
+-            .copied()
++            .map(|x| *x)
+             .collect();
+-        for id in older {
++        for id in older
++            invariant self.sound(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self))
++        {
+             self.drop_partial(id, false);
+-            self.counters.partials_superseded += 1;
++            bump(&mut self.counters.partials_superseded);
+         }
+     }
+ 
+-    fn remove_partial(&mut self, id: PartialId) -> Option<Partial> {
++    fn remove_partial(&mut self, id: PartialId) -> (gone: Option<Partial>)
++        requires old(self).sound()
++        ensures final(self).streams == old(self).streams, final(self).profile == old(self).profile, final(self).sound(),
++            final(self).partials@ == old(self).partials@.remove(id), gone is Some <==> old(self).partials@.contains_key(id),
++            gone is Some ==> gone->0 == old(self).partials@[id],
++    {
++        broadcast use keys;
++        assert(!self.partials@.contains_key(id) ==> self.partials@.remove(id) =~= self.partials@);
+         let partial = self.partials.remove(&id)?;
+         if let Some(queue) = self.by_peer.get_mut(&partial.owner) {
+             queue.retain(|other| *other != id);
+@@ -1389,7 +1953,12 @@
+     /// Drop a partial. With `unreceive`, the parts it held are marked
+     /// missing again — an evicted or expired partial is as if never
+     /// received, so a re-request can fetch its parts again (rules 6, 10).
+-    fn drop_partial(&mut self, id: PartialId, unreceive: bool) {
++    fn drop_partial(&mut self, id: PartialId, unreceive: bool)
++        requires old(self).sound()
++        ensures final(self).sound(), final(self).calm(*old(self)), final(self).partials@ == old(self).partials@.remove(id),
++            !unreceive ==> final(self).streams == old(self).streams,
++    {
++        broadcast use keys;
+         let Some(partial) = self.remove_partial(id) else {
+             return;
+         };
+@@ -1403,36 +1972,60 @@
+             return;
+         }
+         if let Some(bitmap) = state.revisions.get_mut(&id.revision) {
+-            for (part_number, _) in partial.slices.iter().flatten() {
++            let ghost (part_count, was_full) = (bitmap.part_count, bitmap.full());
++            let slices = partial.slices.iter().filter_map(|s: &Option<(u16, Bytes)>| -> (r: Option<&(u16, Bytes)>) ensures r is Some ==> *s == Some(*r->0) { s.as_ref() });
++            for (part_number, _) in it: slices
++                invariant bitmap.wf(), bitmap.part_count == part_count, bitmap.full() ==> was_full,
++                    forall|i: int| 0 <= i < it.seq().len() && it.snapshot@.produces()[i] ==> (#[trigger] it.seq()[i]).0 < part_count,
++            {
+                 bitmap.clear(*part_number);
+             }
+         }
+         // A part made missing again can only make the stream incomplete.
++        let ghost cleared = *self;
++        assert(cleared.sound());
++        assert(cleared.calm(*old(self)));
+         self.update_completeness(id.stream);
++        proof { self.calm_calm(cleared, *old(self)); }
+     }
+ 
+     /// Returns how many partials were dropped.
+-    fn expire_partials(&mut self, now: Now) -> usize {
++    fn expire_partials(&mut self, now: Now) -> usize
++        requires old(self).sound() ensures final(self).sound(), final(self).calm(*old(self)), final(self).partials_from(*old(self))
++    {
++        broadcast use keys;
+         let window = self.profile.multipart_window_ms;
+         let mut expired: Vec<(u64, PartialId)> = self
+             .partials
+             .iter()
+-            .filter(|(_, p)| now.mono_ms >= p.opened_ms.saturating_add(window))
+-            .map(|(id, p)| (p.seq, *id))
++            .filter(|x: &(&PartialId, &Partial)| now.mono_ms >= x.1.opened_ms.saturating_add(window))
++            .map(|x: (&PartialId, &Partial)| (x.1.seq, *x.0))
+             .collect();
+-        expired.sort_by_key(|(seq, _)| *seq);
++        expired.sort_by_key(|x: &(u64, PartialId)| -> (seq: u64) ensures seq == x.0 { x.0 });
+         let dropped = expired.len();
+-        for (_, id) in expired {
++        for (_, id) in expired
++            invariant self.sound(), self.calm(*old(self)), self.partials_from(*old(self))
++        {
++            let ghost before = *self;
+             self.drop_partial(id, true);
+-            self.counters.partials_expired += 1;
++            proof { self.calm_calm(before, *old(self)); }
++            bump(&mut self.counters.partials_expired);
+         }
+         dropped
+     }
+ 
+-    fn update_completeness(&mut self, stream: StreamId) {
++    fn update_completeness(&mut self, stream: StreamId)
++        requires old(self).sound()
++        ensures final(self).sound(), final(self).calm(*old(self)), final(self).partials == old(self).partials,
++            old(self).streams@.contains_key(stream) ==> final(self).streams@[stream].settled(),
++            forall|s: StreamId| #[trigger] old(self).streams@.contains_key(s) && s != stream ==> final(self).streams@[s] == old(self).streams@[s],
++    {
++        broadcast use keys;
++        let ghost profile = self.profile;
+         let Some(state) = self.streams.get_mut(&stream) else {
+             return;
+         };
++        let ghost was = *state;
+         // §5: the era sweep, once per era, when revision 0 is complete.
+         if !state.swept && state.revisions.get(&0).is_some_and(Bitmap::is_full) {
+             state.swept = true;
+@@ -1440,11 +2033,21 @@
+             let mut gone: Vec<EntryKey> = state
+                 .entries
+                 .iter()
+-                .filter(|(_, e)| e.era < era)
+-                .map(|(key, _)| *key)
++                .filter(|x: &(&EntryKey, &Entry)| -> (b: bool) ensures b == (x.1.era < era) { x.1.era < era })
++                .map(|x: (&EntryKey, &Entry)| -> (k: EntryKey) ensures k == *x.0 { *x.0 })
+                 .collect();
++            let ghost found = gone@;
++            assert forall|i: int| 0 <= i < found.len() implies was.entries@.contains_key(#[trigger] found[i]) && was.entries@[found[i]].era < era by {}
+             gone.sort();
+-            for key in gone {
++            proof { same_elements(gone@, found); }
++            assert forall|i: int| 0 <= i < gone@.len() implies was.entries@.contains_key(#[trigger] gone@[i]) && was.entries@[gone@[i]].era < era by { assert(gone@.contains(gone@[i])); }
++            for key in it: gone
++                invariant
++                    forall|i: int| 0 <= i < it.seq().len() ==> was.entries@.contains_key(#[trigger] it.seq()[i]) && was.entries@[it.seq()[i]].era < era,
++                    era == was.era, was.wf(profile), state.wf(profile), state.swept,
++                    *state == (StreamState { entries: state.entries, held_bytes: state.held_bytes, swept: true, ..was }),
++                    state.swept_from(was),
++            {
+                 if let Some(entry) = state.remove_entry(&key) {
+                     self.events.push(ReceiverEvent::EntryRemoved {
+                         stream,
+@@ -1456,8 +2059,8 @@
+             }
+             // Refusals of older eras the current one did not re-assert
+             // leave with them.
+-            state.refused.retain(|_, t| t.era >= era);
+-            if state.refused_overflow.is_some_and(|at| at < era) {
++            state.refused.retain(|_k: &EntryKey, t: &mut Tombstone| -> (b: bool) ensures b == (old(t).era >= era), *final(t) == *old(t) { t.era >= era });
++            if state.refused_overflow.is_some_and(|at: u64| at < era) {
+                 state.refused_overflow = None;
+             }
+         }
+@@ -1487,27 +2090,38 @@
+     /// walk over every stream runs once per second (a clock step either way
+     /// included), and when a dropped partial may have emptied a stream.
+     /// Walking it on every 50 ms tick cost 15 ms at 20,000 origins.
+-    pub fn tick(&mut self, now: Now) {
++    pub fn tick(&mut self, now: Now)
++        requires old(self).wf() ensures final(self).wf(), final(self).thinner(*old(self))
++    {
++        broadcast use keys;
+         let dropped = self.expire_partials(now);
+         let secs = now.unix_secs();
+         if dropped == 0 && self.swept_secs == Some(secs) {
+             return;
+         }
+         self.swept_secs = Some(secs);
+-        let mut ids: Vec<StreamId> = self.streams.keys().copied().collect();
++        let mut ids: Vec<StreamId> = self.streams.keys().map(|x| *x).collect();
+         ids.sort();
+-        for stream in ids {
++        for stream in ids
++            invariant self.wf(), self.thinner(*old(self))
++        {
++            broadcast use keys;
++            let ghost (before, profile) = (*self, self.profile);
+             let Some(state) = self.streams.get_mut(&stream) else {
+                 continue;
+             };
++            let ghost was = *state;
+             let mut gone: Vec<EntryKey> = state
+                 .entries
+                 .iter()
+-                .filter(|(_, e)| u64::from(e.expiry) <= secs)
+-                .map(|(key, _)| *key)
++                .filter(|x: &(&EntryKey, &Entry)| u64::from(x.1.expiry) <= secs)
++                .map(|x: (&EntryKey, &Entry)| *x.0)
+                 .collect();
+             gone.sort();
+-            for key in gone {
++            for key in gone
++                invariant state.wf(profile), state.settled(), state.thinned(was),
++                    *state == (StreamState { entries: state.entries, held_bytes: state.held_bytes, ..was }),
++            {
+                 if let Some(entry) = state.remove_entry(&key) {
+                     self.events.push(ReceiverEvent::EntryRemoved {
+                         stream,
+@@ -1517,15 +2131,20 @@
+                     });
+                 }
+             }
+-            state.tombstones.retain(|_, t| u64::from(t.expiry) > secs);
++            let ghost buried = state.tombstones@;
++            state.tombstones.retain(|_k: &EntryKey, t: &mut Tombstone| -> (b: bool) ensures *final(t) == *old(t) { u64::from(t.expiry) > secs });
++            proof { vstd::set_lib::lemma_len_subset(state.tombstones@.dom(), buried.dom()); }
+             let refusals = state.refused.len();
+-            state.refused.retain(|_, t| u64::from(t.expiry) > secs);
++            state.refused.retain(|_k: &EntryKey, t: &mut Tombstone| -> (b: bool) ensures *final(t) == *old(t) { u64::from(t.expiry) > secs });
+             let refusals_lapsed = state.refused.len() != refusals;
++            assert(state.wf(profile)); assert(state.settled()); assert(state.thinned(was));
+             let idle = state.entries.is_empty()
+                 && state.tombstones.is_empty()
+                 && state.refused.is_empty()
+                 && u64::from(state.era_seen_until) <= secs
+-                && !self.partials.keys().any(|id| id.stream == stream);
++                && !self.partials.keys().any(|id: &PartialId| -> (b: bool) ensures b == (id.stream == stream) { id.stream == stream });
++            let ghost mid = *self;
++            assert(mid.wf() && mid.thinner(before));
+             if idle {
+                 if let Some(state) = self.streams.remove(&stream) {
+                     self.order.remove(&(state.rank, stream));
+@@ -1537,6 +2156,7 @@
+                     self.update_completeness(stream);
+                 }
+             }
++            proof { self.thinner_thinner(mid, before); self.thinner_thinner(before, *old(self)); }
+         }
+     }
+ 
+@@ -1598,37 +2218,62 @@
+ 
+     /// Drop every partial `peer` opened (its session ended). Their parts
+     /// are marked missing again.
+-    pub fn forget_peer(&mut self, peer: u64) {
++    pub fn forget_peer(&mut self, peer: u64)
++        requires old(self).wf() ensures final(self).wf(), final(self).thinner(*old(self))
++    {
+         let ids: Vec<PartialId> = self
+             .by_peer
+             .get(&peer)
+-            .map(|q| q.iter().copied().collect())
++            .map(|q| q.iter().map(|x| *x).collect())
+             .unwrap_or_default();
+-        for id in ids {
++        for id in ids
++            invariant self.wf(), self.thinner(*old(self))
++        {
++            let ghost before = *self;
+             self.drop_partial(id, true);
++            proof { self.thinner_thinner(before, *old(self)); }
+         }
+     }
+ 
+     /// Forget every stream of `origin`, and its partials, without events.
+-    pub fn forget_origin(&mut self, origin: u64) {
+-        let ids: Vec<PartialId> = self
++    pub fn forget_origin(&mut self, origin: u64)
++        requires old(self).wf() ensures final(self).wf(), final(self).thinner(*old(self))
++    {
++        broadcast use keys;
++        let of_origin = self
+             .partials
+             .keys()
+-            .filter(|id| id.stream.origin == origin)
+-            .copied()
+-            .collect();
+-        for id in ids {
++            .filter(|id: &&PartialId| -> (b: bool) ensures b == (id.stream.origin == origin) { id.stream.origin == origin });
++        let ids: Vec<PartialId> = of_origin.map(|x: &PartialId| -> (id: PartialId) ensures id == *x { *x }).collect();
++        assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) && id.stream.origin == origin implies ids@.contains(id) by {
++            let keys = IteratorSpec::remaining(&filter_iter(of_origin));
++            refs_index(keys);
++            assert(keys.unref().to_set().contains(id));
++            let i = choose|i: int| 0 <= i < keys.len() && *#[trigger] keys[i] == id;
++            kept_is_there(keys, filter_keep(of_origin), IteratorSpec::remaining(&of_origin), i);
++            let k = choose|k: int| 0 <= k < IteratorSpec::remaining(&of_origin).len() && IteratorSpec::remaining(&of_origin)[k] == keys[i];
++            assert(ids@[k] == id);
++        }
++        for id in it: ids
++            invariant self.wf(), self.streams == old(self).streams, self.profile == old(self).profile, self.partials_from(*old(self)), it.seq() == ids@,
++                forall|i: int| 0 <= i < it.index() ==> !self.partials@.contains_key(#[trigger] ids@[i]),
++        {
+             self.remove_partial(id);
+         }
+-        let (order, incomplete) = (&mut self.order, &mut self.incomplete);
+-        self.streams.retain(|stream, state| {
+-            let keep = stream.origin != origin;
+-            if !keep {
+-                order.remove(&(state.rank, *stream));
+-                incomplete.remove(stream);
++        assert forall|id: PartialId| #[trigger] self.partials@.contains_key(id) implies id.stream.origin != origin by {
++            if id.stream.origin == origin { assert(old(self).partials@.contains_key(id)); assert(ids@.contains(id)); }
++        }
++        let gone: Vec<StreamId> = self.streams.keys().filter(|s: &&StreamId| -> (b: bool) ensures b == (s.origin == origin) { s.origin == origin }).map(|x: &StreamId| -> (s: StreamId) ensures s == *x { *x }).collect();
++        for stream in it: gone
++            invariant self.wf(), self.thinner(*old(self)), forall|i: int| 0 <= i < it.seq().len() ==> (#[trigger] it.seq()[i]).origin == origin,
++                forall|id: PartialId| #[trigger] self.partials@.contains_key(id) ==> id.stream.origin != origin,
++        {
++            broadcast use keys;
++            if let Some(state) = self.streams.remove(&stream) {
++                self.order.remove(&(state.rank, stream));
++                self.incomplete.remove(&stream);
+             }
+-            keep
+-        });
++        }
+     }
+ }
+ 
+@@ -1637,6 +2282,7 @@
+ /// [`MAX_WANT_PARTS`] parts, a long run split across several. What
+ /// [`CapPartReceiver::wants`] does for every missing revision, for a
+ /// caller that asks only for the revisions due.
++#[verifier::exec_allows_no_decreases_clause]
+ pub fn revision_wants(stream: StreamId, missing: &MissingRevision) -> Vec<Want> {
+     let target = RevisionId {
+         origin: stream.origin,
+@@ -1674,3 +2320,8 @@
+     }
+     wants
+ }
++
++impl PartialEq for PartialId {
++    fn eq(&self, o: &PartialId) -> bool { self.stream == o.stream && self.key == o.key && self.era == o.era && self.revision == o.revision }
++}
++}
