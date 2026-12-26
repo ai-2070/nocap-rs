@@ -39,3 +39,17 @@ jobs:
           NOCAP_CASES: ${{ matrix.what == 'test' && 20000 || 1000 }}
       - if: matrix.what == 'mutants'
         run: bash scripts/net-laws.sh mutants
+  verus:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        what: [prove, mutants, read, same]
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install "$(sed -n 's/^verus_rust = "\(.*\)"/\1/p' pins.toml)" --profile minimal
+      - run: bash scripts/verus.sh setup
+      - run: bash scripts/verus.sh ${{ matrix.what }}
+        env:
+          NOCAP_CASES: 5000
