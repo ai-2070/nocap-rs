@@ -90,34 +90,58 @@ pub struct Source {
     pub canaries: Vec<String>,
 }
 
-/// Read every file, given as its path below the package with `/` and its text.
-pub fn read(files: &[(String, String)]) -> Result<Source, String> {
-    let mut source = Source::default();
-    for (file, text) in files {
-        let tokens = TokenStream::from_str(text)
-            .map_err(|e| format!("{file}:{}: {e}", e.span().start().line))?;
-        let mut reader = Reader {
-            file,
-            files,
-            source: &mut source,
-        };
-        let module = module(file);
-        let scope = Scope {
-            module: module.clone(),
-            name: module.last().cloned().into_iter().collect(),
-        };
-        reader.items(tokens, &scope);
+/// Gives a file its name and its text.
+pub type Load<'a> = &'a dyn Fn(&str) -> Option<(String, String)>;
+
+/// Read a package, starting at `root` and following `mod`, `#[path]` and
+/// `include!` as the compiler does, but whatever `#[cfg]` says. `load` takes
+/// the path of a file from the package, with `/`, and gives the one name it has
+/// however it is reached, and its text. Files in `others` that
+/// are not reached so are read too: a macro may bring them in.
+pub fn read(root: &str, others: &[String], load: Load<'_>) -> Result<Source, String> {
+    let mut reader = Reader {
+        file: String::new(),
+        mod_rs: false,
+        load,
+        seen: Vec::new(),
+        failed: None,
+        source: Source::default(),
+    };
+    for file in std::iter::once(root).chain(others.iter().map(String::as_str)) {
+        if !reader.seen.iter().any(|seen| seen == file) {
+            let module = module(file);
+            let scope = Scope {
+                name: module.last().cloned().into_iter().collect(),
+                inline: Vec::new(),
+                module,
+            };
+            if !reader.enter(file, is_mod_rs(file), &scope) {
+                return Err(format!("{file} could not be read"));
+            }
+        }
     }
+    if let Some(error) = reader.failed {
+        return Err(error);
+    }
+    let mut source = reader.source;
     source.assumptions.sort();
+    source.assumptions.dedup();
     source.theorems.sort_by(|a, b| a.at.cmp(&b.at));
+    source.theorems.dedup();
+    source.canaries.sort();
+    source.canaries.dedup();
     Ok(source)
 }
 
-/// The module a file is, if no `#[path]` says otherwise.
+/// The module a file is, if nothing says otherwise.
 fn module(file: &str) -> Vec<String> {
     let path = file.strip_prefix("src/").unwrap_or(file);
     let path = path.strip_suffix(".rs").unwrap_or(path);
-    let mut parts: Vec<String> = path.split('/').map(String::from).collect();
+    let mut parts: Vec<String> = path
+        .split('/')
+        .filter(|part| *part != "..")
+        .map(String::from)
+        .collect();
     if matches!(
         parts.last().map(String::as_str),
         Some("mod" | "lib" | "main")
@@ -130,8 +154,10 @@ fn module(file: &str) -> Vec<String> {
 #[derive(Clone)]
 struct Scope {
     module: Vec<String>,
-    /// The part of a function's path that is known even under `#[path]`.
+    /// The end of the path of a function here.
     name: Vec<String>,
+    /// The modules around it that are in the same file.
+    inline: Vec<String>,
 }
 
 impl Scope {
@@ -140,30 +166,95 @@ impl Scope {
         scope.name.push(name.to_string());
         if is_module {
             scope.module.push(name.to_string());
+            scope.inline.push(name.to_string());
         }
         scope
     }
 }
 
 struct Reader<'a> {
-    file: &'a str,
-    files: &'a [(String, String)],
-    source: &'a mut Source,
+    file: String,
+    /// Its submodules are beside it, not in a directory of its name.
+    mod_rs: bool,
+    load: Load<'a>,
+    seen: Vec<String>,
+    /// The first file that is not Rust.
+    failed: Option<String>,
+    source: Source,
 }
 
 impl Reader<'_> {
+    /// Read a file as part of `scope`. `false` if there is none.
+    fn enter(&mut self, file: &str, mod_rs: bool, scope: &Scope) -> bool {
+        let Some((file, text)) = (self.load)(file) else {
+            return false;
+        };
+        // Twice in the same file is a cycle, or a module under two names.
+        if self.seen.contains(&file) {
+            return true;
+        }
+        self.seen.push(file.clone());
+        let file_before = std::mem::replace(&mut self.file, file.clone());
+        let mod_rs_before = std::mem::replace(&mut self.mod_rs, mod_rs);
+        match TokenStream::from_str(&text) {
+            Ok(tokens) => self.items(tokens, scope),
+            Err(e) => {
+                let line = e.span().start().line;
+                self.failed.get_or_insert(format!("{file}:{line}: {e}"));
+            }
+        }
+        self.file = file_before;
+        self.mod_rs = mod_rs_before;
+        true
+    }
+
+    /// `mod name;`, with the paths its attributes name.
+    fn outside(&mut self, name: &str, paths: &[String], scope: &Scope, line: usize) {
+        let mut inner = scope.inside(name, true);
+        inner.inline.clear();
+        for path in paths {
+            if !self.enter(&beside(&self.file, path), true, &inner) {
+                self.assume(Kind::Unread, path.clone(), line);
+            }
+        }
+        if !paths.is_empty() {
+            return;
+        }
+        // Below the file's own directory, or that of its module, and in the
+        // directories of the inline modules around it.
+        let mut dir = if self.mod_rs {
+            String::new()
+        } else {
+            let own = self.file.rsplit('/').next().unwrap_or_default();
+            format!("{}/", own.trim_end_matches(".rs"))
+        };
+        for outer in &scope.inline {
+            dir += &format!("{outer}/");
+        }
+        let found = [format!("{dir}{name}.rs"), format!("{dir}{name}/mod.rs")]
+            .iter()
+            .any(|path| self.enter(&beside(&self.file, path), is_mod_rs(path), &inner));
+        if !found {
+            self.assume(Kind::Unread, format!("mod {name}"), line);
+        }
+    }
+
     /// Read a list of items, or any other tokens: what is not an item is
     /// searched for the same words.
     fn items(&mut self, tokens: TokenStream, scope: &Scope) {
         let tokens: Vec<TokenTree> = tokens.into_iter().collect();
         let mut docs: Vec<String> = Vec::new();
+        let mut paths: Vec<String> = Vec::new();
         let mut i = 0;
         while i < tokens.len() {
             let line = tokens[i].span().start().line;
             if let Some((attribute, after)) = attribute(&tokens, i) {
                 match doc(&attribute) {
                     Some(text) => docs.push(text),
-                    None => self.attribute(attribute, &tokens[after..], line),
+                    None => {
+                        paths.extend(path(&attribute));
+                        self.attribute(attribute, &tokens[after..], line);
+                    }
                 }
                 i = after;
                 continue;
@@ -210,7 +301,22 @@ impl Reader<'_> {
                     self.assume(Kind::Gap, format!("{word}(..)"), line);
                 }
                 "include" if is(next, "!") => {
-                    self.assume(Kind::Unread, "include!(..)".into(), line);
+                    let path = match tokens.get(i + 2) {
+                        Some(TokenTree::Group(group)) => literal(group.stream()),
+                        _ => None,
+                    };
+                    let read = path
+                        .as_ref()
+                        .is_some_and(|path| self.enter(&beside(&self.file, path), true, scope));
+                    if !read {
+                        let what = path.unwrap_or_else(|| "include!(..)".into());
+                        self.assume(Kind::Unread, what, line);
+                    }
+                }
+                "mod" if is(tokens.get(i + 2), ";") => {
+                    if let Some(TokenTree::Ident(name)) = next {
+                        self.outside(&name.to_string(), &paths, scope, line);
+                    }
                 }
                 "mod" | "trait" => {
                     if let Some(TokenTree::Ident(name)) = next
@@ -233,6 +339,10 @@ impl Reader<'_> {
                     }
                 }
                 _ => {}
+            }
+            // The paths are for the next item only.
+            if !matches!(word.as_str(), "pub" | "unsafe") {
+                paths.clear();
             }
             i += 1;
         }
@@ -273,19 +383,7 @@ impl Reader<'_> {
 
     /// `rest` is what follows the attribute.
     fn attribute(&mut self, attribute: TokenStream, rest: &[TokenTree], line: usize) {
-        let words = words(attribute.clone());
-        let tokens: Vec<TokenTree> = attribute.into_iter().collect();
-        if word(&tokens[0]) == "path" && is(tokens.get(1), "=") {
-            let path = tokens.get(2).map(ToString::to_string).unwrap_or_default();
-            let path = path.trim_matches('"');
-            if !self
-                .files
-                .iter()
-                .any(|(file, _)| *file == self.beside(path))
-            {
-                self.assume(Kind::Unread, path.to_string(), line);
-            }
-        }
+        let words = words(attribute);
         for word in words {
             let kind = match word.as_str() {
                 "external_body" => Kind::Body,
@@ -311,21 +409,53 @@ impl Reader<'_> {
             line,
         }
     }
+}
 
-    /// `path` taken from the directory of this file.
-    fn beside(&self, path: &str) -> String {
-        let mut parts: Vec<&str> = self.file.split('/').collect();
-        parts.pop();
-        for part in path.split('/') {
-            match part {
-                "." => {}
-                ".." if parts.last().is_some_and(|last| *last != "..") => {
-                    parts.pop();
-                }
-                part => parts.push(part),
+fn is_mod_rs(file: &str) -> bool {
+    matches!(
+        file.rsplit('/').next(),
+        Some("mod.rs" | "lib.rs" | "main.rs")
+    )
+}
+
+/// `path` taken from the directory of `file`.
+fn beside(file: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = file.split('/').collect();
+    parts.pop();
+    for part in path.split('/') {
+        match part {
+            "." => {}
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
+                parts.pop();
             }
+            part => parts.push(part),
         }
-        parts.join("/")
+    }
+    parts.join("/")
+}
+
+/// The files of `path = ".."`, also inside `cfg_attr`.
+fn path(attribute: &TokenStream) -> Vec<String> {
+    let tokens: Vec<TokenTree> = attribute.clone().into_iter().collect();
+    let mut found = Vec::new();
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => found.extend(path(&group.stream())),
+            token if word(token) == "path" && is(tokens.get(i + 1), "=") => {
+                found.extend(tokens.get(i + 2).and_then(|t| literal(t.clone().into())));
+            }
+            _ => {}
+        }
+    }
+    found
+}
+
+/// The text of a string literal that is all there is.
+fn literal(tokens: TokenStream) -> Option<String> {
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    match &tokens[..] {
+        [TokenTree::Literal(text)] => Some(unquote(&text.to_string())),
+        _ => None,
     }
 }
 
@@ -522,7 +652,10 @@ mod tests {
     use super::*;
 
     fn one(file: &str, text: &str) -> Source {
-        read(&[(file.to_string(), text.to_string())]).unwrap()
+        read(file, &[], &|path| {
+            (path == file).then(|| (path.to_string(), text.to_string()))
+        })
+        .unwrap()
     }
 
     fn assumed(text: &str) -> Vec<(Kind, String, usize)> {
@@ -608,7 +741,7 @@ mod tests {
                 (Kind::Gap, "admit(..)".to_string(), 10),
                 (Kind::Gap, "assume(..)".to_string(), 10),
                 (Kind::Unread, "../../y.rs".to_string(), 14),
-                (Kind::Unread, "include!(..)".to_string(), 13),
+                (Kind::Unread, "x.rs".to_string(), 13),
             ]
         );
     }
@@ -629,18 +762,93 @@ mod tests {
         );
     }
 
+    fn package(files: &[(&str, &str)], others: &[&str]) -> Source {
+        let others: Vec<String> = others.iter().map(ToString::to_string).collect();
+        read("src/lib.rs", &others, &|path| {
+            // The package is in a directory `here`.
+            let path = path.replace("../here/", "");
+            let found = files.iter().find(|(file, _)| *file == path);
+            found.map(|(_, text)| (path, text.to_string()))
+        })
+        .unwrap()
+    }
+
     #[test]
-    fn a_path_to_a_known_file_is_followed() {
-        let files = [
-            (
-                "src/a/b.rs".to_string(),
-                "#[path = \"../c.rs\"] mod c;".into(),
-            ),
-            ("src/c.rs".to_string(), "/// THEOREM. x\nfn t() {}".into()),
-        ];
-        let source = read(&files).unwrap();
+    fn files_are_followed_and_keep_the_name_of_their_module() {
+        let theorem = "/// THEOREM. x\nfn t() {}";
+        let source = package(
+            &[
+                (
+                    "src/lib.rs",
+                    "#[path = \"../../other/m.rs\"] pub mod shared; mod a; mod in_ { mod b; }",
+                ),
+                (
+                    "../other/m.rs",
+                    "#[cfg(x)] include!(\"proof/inc.rs\"); mod deep;",
+                ),
+                (
+                    "../other/proof/inc.rs",
+                    "proof fn canary() ensures false {} /// THEOREM. x\nfn included() {}",
+                ),
+                ("../other/deep.rs", theorem),
+                ("src/a.rs", "#[cfg_attr(x, path = \"c.rs\")] mod c;"),
+                ("src/c.rs", theorem),
+                ("src/in_/b.rs", theorem),
+                ("src/by_macro.rs", theorem),
+            ],
+            &["src/c.rs", "src/by_macro.rs"],
+        );
         assert_eq!(source.assumptions, []);
-        assert_eq!(source.theorems[0].path, "c::t");
+        assert_eq!(source.canaries, ["shared"]);
+        let paths: Vec<_> = source.theorems.iter().map(|t| t.path.as_str()).collect();
+        assert_eq!(
+            paths,
+            [
+                "shared::deep::t",
+                "shared::included",
+                "by_macro::t",
+                "a::c::t",
+                "in_::b::t"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_file_reached_from_outside_is_read_once() {
+        let source = package(
+            &[
+                ("src/lib.rs", "#[path = \"../../other/m.rs\"] mod m;"),
+                ("../other/m.rs", "include!(\"../here/src/inc.rs\");"),
+                ("src/inc.rs", "proof fn canary() ensures false {}"),
+            ],
+            &["src/inc.rs"],
+        );
+        assert_eq!(source.assumptions, []);
+        assert_eq!(source.canaries, ["m"]);
+    }
+
+    #[test]
+    fn a_file_that_is_not_there_is_an_assumption() {
+        let source = package(
+            &[(
+                "src/lib.rs",
+                "mod a; #[path = \"b.rs\"] mod c; include!(concat!(\"x\"));",
+            )],
+            &[],
+        );
+        let what: Vec<_> = source
+            .assumptions
+            .iter()
+            .map(|a| (a.kind, a.what.as_str()))
+            .collect();
+        assert_eq!(
+            what,
+            [
+                (Kind::Unread, "b.rs"),
+                (Kind::Unread, "include!(..)"),
+                (Kind::Unread, "mod a")
+            ]
+        );
     }
 
     #[test]
@@ -674,6 +882,13 @@ mod tests {
 
     #[test]
     fn text_that_is_not_rust_is_an_error() {
-        assert!(read(&[("src/lib.rs".into(), "fn f( {".into())]).is_err());
+        assert!(
+            read("src/lib.rs", &[], &|_| Some((
+                String::new(),
+                "fn f( {".into()
+            )))
+            .is_err()
+        );
+        assert!(read("src/lib.rs", &[], &|_| None).is_err());
     }
 }

@@ -124,7 +124,16 @@ fn check(mut args: Vec<String>) -> Result<ExitCode, String> {
     let as_json = args.iter().any(|arg| arg == "--json");
     args.retain(|arg| arg != "--json");
 
-    let source = source::read(&sources(&package(&args)?)?)?;
+    let package = package(&args)?;
+    let source = source::read("src/lib.rs", &sources(&package)?, &|file| {
+        let path = package.join(file);
+        let text = std::fs::read_to_string(&path).ok()?;
+        // A file of the package may be reached from outside, by way of `..`.
+        let inside = (path.canonicalize().ok())
+            .zip(here(&package).canonicalize().ok())
+            .and_then(|(path, package)| Some(slashes(path.strip_prefix(package).ok()?)));
+        Some((inside.unwrap_or_else(|| file.to_string()), text))
+    })?;
     if source.theorems.is_empty() {
         return Err("no theorems found: start the doc comment of one with THEOREM".into());
     }
@@ -258,15 +267,11 @@ fn package(args: &[String]) -> Result<PathBuf, String> {
 }
 
 /// The Rust files of a package that can be part of its library, sorted.
-fn sources(package: &Path) -> Result<Vec<(String, String)>, String> {
+fn sources(package: &Path) -> Result<Vec<String>, String> {
     let mut files = Vec::new();
     let mut dirs = vec![package.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        let here = if dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            &dir
-        };
+        let here = here(&dir);
         let error = |e: std::io::Error| format!("{}: {e}", here.display());
         for entry in std::fs::read_dir(here).map_err(error)? {
             let path = entry.map_err(error)?.path();
@@ -278,16 +283,26 @@ fn sources(package: &Path) -> Result<Vec<(String, String)>, String> {
                     dirs.push(path);
                 }
             } else if name.ends_with(".rs") {
-                let content = std::fs::read_to_string(&path)
-                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 let below = path
                     .strip_prefix(package)
                     .or_else(|_| path.strip_prefix("."));
-                let below = below.unwrap_or(&path).to_string_lossy().replace('\\', "/");
-                files.push((below.trim_start_matches("./").to_string(), content));
+                files.push(slashes(below.unwrap_or(&path)));
             }
         }
     }
     files.sort();
     Ok(files)
+}
+
+/// The empty path is the current directory.
+fn here(dir: &Path) -> &Path {
+    if dir.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        dir
+    }
+}
+
+fn slashes(path: &Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
 }

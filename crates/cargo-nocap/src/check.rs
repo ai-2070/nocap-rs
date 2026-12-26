@@ -162,7 +162,8 @@ fn verdict(
     }
     names.dedup();
     if names.is_empty() {
-        let why = "Verus did not check this function: its body is assumed, or it is outside the proof, or `#[path]` gives its file another name";
+        let why =
+            "Verus did not check this function: its body is assumed, or it is outside the proof";
         return (Verdict::NotRead, why.into());
     }
     if names.len() > 1 {

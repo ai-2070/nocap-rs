@@ -65,8 +65,8 @@ are in use:
     #[cfg(nocap_canary)]
     proof fn canary() ensures false {}
 
-The search for theorems and assumptions reads every file of the package and does not look at
-`#[cfg]`, so it can list too much. It does not look into dependencies. `assume` and `admit`
+The search for theorems and assumptions reads every file of the package, and those it takes from
+outside with `#[path]` or `include!`. It does not look at `#[cfg]`, so it can list too much. It does not look into dependencies. `assume` and `admit`
 anywhere mean that nothing is proved.
 
 ## Net
