@@ -10,6 +10,10 @@ only for the values the [laws](net-laws.md) try.
     bash scripts/verus.sh mutants    # 21 broken versions; the proof has to fail for each
     bash scripts/verus.sh same       # Net's tests and the laws on the edited receiver
 
+The proof is moving into Net, on its current code and without a patch:
+[ai-2070/net#1794](https://github.com/ai-2070/net/pull/1794). What follows is about the pinned
+commit, which is older than the fix below.
+
 ## The theorems
 
 **Any sequence of calls** (`any_calls` in [`fencing.rs`](../verus/fencing.rs)). Take a receiver,
@@ -81,5 +85,5 @@ entry is taken in. The stream then reports itself complete, and refreshes keep e
 entry. A test without nocap shows it on Net's unmodified code: with a cap of one entry the
 removed entry is held, with a cap of eight it is not. The comment in `apply_record` says the
 tombstone is not remembered; the one on `refuse_record` says that an older record cannot come
-back. Not reported to Net yet; Net's code was
-not changed.
+back. Fixed in Net by
+[#1792](https://github.com/ai-2070/net/pull/1792).

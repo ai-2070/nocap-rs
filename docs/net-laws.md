@@ -35,4 +35,5 @@ per unix second and remembers which one. If the clock steps back, a part arrives
 expires by that second, and the clock returns to it, the next tick does not sweep, and the
 entry stays until the second after. The comment on `tick` says a clock step either way is
 covered. It lasts at most until the next second in which `tick` runs. A test without nocap
-shows the same. Not reported to Net yet; Net's code was not changed.
+shows the same. Fixed in Net by
+[#1792](https://github.com/ai-2070/net/pull/1792); the pinned commit is older.

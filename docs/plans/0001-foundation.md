@@ -78,4 +78,6 @@ is the engine since 2026-12-26. The rest of the plan is rewritten for it.
 - **5, done.** A theorem is a function whose doc comment starts with `THEOREM`. The verdict is
   `proved` only if nothing in the whole run fails, because Verus does not say which proofs a
   theorem uses. The canary has a run of its own.
-- **6, not started.** It needs an agreement with Net.
+- **6, in review:** [ai-2070/net#1794](https://github.com/ai-2070/net/pull/1794). The contracts are
+  attributes behind `verus_only` in Net's source, and the invariant and lemmas a package beside it.
+  Once it is merged, `verus/` and the proof part of `scripts/verus.sh` can go.
