@@ -297,8 +297,12 @@ impl Reader<'_> {
                     });
                     self.assume(Kind::Contract, target.unwrap_or_default(), line);
                 }
+                // Verus's are free functions. A method of that name is not one of them.
                 "assume" | "admit" | "assume_new" | "assume_new_fallback"
-                    if group(next, Delimiter::Parenthesis).is_some() =>
+                    if group(next, Delimiter::Parenthesis).is_some()
+                        && !(i > 0
+                            && (is(Some(&tokens[i - 1]), ".")
+                                || word_is(&tokens[i - 1], "fn"))) =>
                 {
                     self.assume(Kind::Gap, format!("{word}(..)"), line);
                 }
@@ -588,6 +592,10 @@ fn word(token: &TokenTree) -> String {
     }
 }
 
+fn word_is(token: &TokenTree, expected: &str) -> bool {
+    word(token) == expected
+}
+
 fn is(token: Option<&TokenTree>, punct: &str) -> bool {
     matches!(token, Some(TokenTree::Punct(p)) if punct.starts_with(p.as_char()))
 }
@@ -757,6 +765,15 @@ mod tests {
             assumed("// assume(false)\n/* admit() */ fn f() { let s = \"assume(false)\"; }"),
             []
         );
+    }
+
+    #[test]
+    fn a_method_of_the_same_name_is_not_a_gap() {
+        assert_eq!(
+            assumed("impl W { fn admit(&mut self, n: u64) { self.w.admit(n); } }"),
+            []
+        );
+        assert_eq!(assumed("fn f() { proof { admit(); } }").len(), 1);
     }
 
     #[test]
