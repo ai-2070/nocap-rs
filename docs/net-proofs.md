@@ -1,5 +1,11 @@
 # What is proved about Net's capability-part receiver
 
+> **Do not rely on the copy of the proof in this repository.** Two of its axioms,
+> `entry_keys_order` and `stream_ids_order` in `verus/models.rs`, contradict Verus's library:
+> `false` follows from them once `obeys_cmp_partial_ord` and `obeys_cmp_ord` are revealed, and the
+> canary did not reveal them. The proof in Net does without them, and the same theorems hold there:
+> [ai-2070/net#1794](https://github.com/ai-2070/net/pull/1794).
+
 [Verus](https://github.com/verus-lang/verus) proves the statements below about the code of
 `CapPartReceiver` at the commit of Net in [`pins.toml`](../pins.toml), after the edits in
 [`annotate.patch`](../verus/annotate.patch). They hold for every input and every receiver, not

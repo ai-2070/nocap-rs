@@ -69,6 +69,9 @@ The search for theorems and assumptions reads every file of the package, and tho
 outside with `#[path]` or `include!`. It does not look at `#[cfg]`, so it can list too much. It does not look into dependencies. `assume` and `admit`
 anywhere mean that nothing is proved.
 
+A canary finds a contradiction only among what it uses. Name every axiom in it, and `reveal` every
+opaque definition the axioms are about, those of `vstd` included.
+
 ## Net
 
 [`docs/net-laws.md`](docs/net-laws.md) lists the laws about Net's capability-part receiver.
